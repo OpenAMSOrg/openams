@@ -369,6 +369,9 @@ def resolve_capabilities(configured, constants):
             ("tray_write", "AMS_CAP_TRAY_WRITE"),
             ("fps_toolhead", "AMS_CAP_FPS_TOOLHEAD"),
             ("reverse_follower", "AMS_CAP_REVERSE_FOLLOWER"),
+            # A unit whose follower can rest between prints with the loaded
+            # bay kept (oams_cmd_follower enable=2); absent means it cannot.
+            ("follower_standby", "AMS_CAP_FOLLOWER_STANDBY"),
             # A unit that measures its PTFE path itself and reports it
             # (C1 section 4.4.1): OAMS_CALIBRATE_PTFE_LENGTH runs on it, after
             # (and over) AMS_HT_CAP_PTFE_CALIBRATION, which such firmware

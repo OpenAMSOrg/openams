@@ -141,7 +141,11 @@ array position).
   §4.2). The manager re-establishes the forward follower itself once the lane
   is idle and healthy; a refusal first leaves the lane stopped (`following`
   false, `motion_settled` true) and is retried a bounded number of times. A
-  failed unload/load flow leaves its follower stopped, the lane as it is. A
+  failed unload/load flow leaves its follower stopped, the lane as it is. On a
+  unit with follower standby (`AMS_CAP_FOLLOWER_STANDBY`) the follower rests
+  whenever no print is printing or paused: such a lane reads `following`
+  false and, on the `oams_manager` status lane, `follower` `"standby"`
+  (C2 §4.2); it is still loaded and `motion_settled`. A
   loaded bay is not shown unloaded for a hub-sensor flicker while a flow runs
   on its lane.
 - A **unit** is a physical feeder attached to one lane. `kind` is a stable

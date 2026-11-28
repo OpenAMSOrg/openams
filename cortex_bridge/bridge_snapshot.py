@@ -96,7 +96,9 @@ IMAGE_BITS = ("tx", "motion", "dryer", "tray_info", "tag_read",
               "diagnostics", "production", "application")
 ROLE_BITS = ("master", "foreign_master", "tx_fault", "awaiting")
 POLICY_BITS = ("master", "motion", "dryer")
-HOST_BITS = ("attached", "configured", "heard")
+# follower_standby (bridge 41): the loaded bay's follower is resting
+# (follower standby, or held after the host session ended).
+HOST_BITS = ("attached", "configured", "heard", "follower_standby")
 FLAG_BITS = ("model", "identity", "status", "announce", "conflict", "fresh",
              "synthetic")
 # retract (bridge 14): the row is a pull back's (an unload, or a calibration's
@@ -172,7 +174,7 @@ def _policy(value: int) -> dict:
 
 
 def _host_flags(value: int) -> dict:
-    flags = _bits(HOST_BITS, value & 0x07)
+    flags = _bits(HOST_BITS, value & 0x0F)
     flags["latch"] = enum_name(LATCH, value >> 4 & 0x03)
     return flags
 

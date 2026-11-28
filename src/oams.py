@@ -44,6 +44,7 @@ from .oams_state import (
     OAMS_OP_CODE_TIMEOUT,
     FOLLOWER_REVERSE,
     FOLLOWER_FORWARD,
+    FOLLOWER_STANDBY,
     POLL_INTERVAL,
     OAMS_ACTION_TIMEOUT,
 )
@@ -2978,6 +2979,15 @@ class OAMS(oams_ext.UnitHooks):
         (absent or 1: the reverse follower exists, as always)."""
         return self.capabilities.get("reverse_follower") is not False
 
+    @property
+    def has_follower_standby(self):
+        """True only for a firmware that reports AMS_CAP_FOLLOWER_STANDBY=1:
+        its follower can rest between prints with the loaded bay kept."""
+        caps = getattr(self, "capabilities", None) or {}
+        return caps.get("follower_standby") is True
+
+    FOLLOWER_STANDBY_REFUSAL = "this unit has no follower standby"
+
     #: How long an enable request waits for the firmware's reply. A forward
     #: follower is answered at once.
     FOLLOWER_REPLY_WAIT = 0.3
@@ -2999,7 +3009,14 @@ class OAMS(oams_ext.UnitHooks):
         (any code but success, e.g. a reverse follow it cannot do) is
         returned as a :class:`FollowerResult` and recorded in
         `follower_refusal`. An accepted request, a disable (always accepted)
-        and a firmware that sends no reply return None, as before."""
+        and a firmware that sends no reply return None, as before.
+
+        `enable` FOLLOWER_STANDBY (2) rests the follower with the loaded bay
+        kept, on a unit that publishes AMS_CAP_FOLLOWER_STANDBY; it moves
+        nothing, so it needs no motion permission, and the unit answers it
+        as stopped."""
+        if enable == FOLLOWER_STANDBY:
+            return self._set_follower_standby(direction)
         if enable:
             self._require_motion()
         if self.oams_follower_cmd is None:
@@ -3043,6 +3060,30 @@ class OAMS(oams_ext.UnitHooks):
             return None
         reason = "the unit refused the %s follower (%s)" % (
             "forward" if direction else "reverse",
+            self._follower_failure_detail(reply["code"], reply.get("value")))
+        self.follower_refusal = reason
+        logging.warning("OAMS[%s]: %s", self.oams_idx, reason)
+        return FollowerResult(refused=True, reason=reason)
+
+    def _set_follower_standby(self, direction):
+        if not self.has_follower_standby:
+            # Never sent to a unit that does not publish the capability.
+            self.follower_refusal = self.FOLLOWER_STANDBY_REFUSAL
+            return FollowerResult(refused=True,
+                                  reason=self.FOLLOWER_STANDBY_REFUSAL)
+        if self.oams_follower_cmd is None:
+            return None
+        self.follower_refusal = None
+        self.follower_failed = None
+        self._follower_reply = None
+        self.oams_follower_cmd.send([FOLLOWER_STANDBY, direction])
+        reply = self._await_follower_reply(self.FOLLOWER_REPLY_WAIT,
+                                           OAMS_STATUS_STOPPED)
+        if reply is None or reply is self._NO_WAIT:
+            return None
+        if reply["code"] == OAMS_OP_CODE_SUCCESS:
+            return None
+        reason = "the unit refused the follower standby (%s)" % (
             self._follower_failure_detail(reply["code"], reply.get("value")))
         self.follower_refusal = reason
         logging.warning("OAMS[%s]: %s", self.oams_idx, reason)

@@ -2,6 +2,13 @@
  "schema": 1,
  "packages": [
   {
+   "version": 41,
+   "file": "bridge-41.oac2",
+   "sha256": "5a6f0cdd1ec34d57960454c2c8becc6064b0bfff04467fb16217a3df4f99097d",
+   "released": "2026-11-28",
+   "notes": "The AMS feed motor now rests whenever the printer isn't printing, loading or unloading. With this OpenAMS, a loaded lane's follower goes to standby when a print ends, after a load or unload outside a print and after a restart, and comes back on when the next print starts or resumes; it stays on while a print is paused. As a backstop, the bridge rests a follower that has had no command and no filament movement for 30 minutes. The support report shows a resting follower."
+  },
+  {
    "version": 40,
    "file": "bridge-40.oac2",
    "sha256": "ed93abbf1b965ef278a55db9e85c71cdcd975980fa102ccd0b7ee373d5e2049c",

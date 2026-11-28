@@ -554,7 +554,8 @@ class Runtime:
             logging.info("OAMS: session ended (%s); dropping %s effect",
                          ended, type(e).__name__)
             return
-        if isinstance(e, S.SetFollower) and e.enable and e.fps:
+        if (isinstance(e, S.SetFollower) and e.enable
+                and e.enable != S.FOLLOWER_STANDBY and e.fps):
             getattr(self, "_terminal_stop_proof", {}).pop(e.fps, None)
             getattr(self, "_terminal_stop_pending", {}).pop(e.fps, None)
         if (isinstance(e, S.SetFollower) and
@@ -604,14 +605,20 @@ class Runtime:
                     # devices may return admission without proving motor state.
                     if getattr(response, "follower_confirmed", True) is False:
                         self.dispatch(S.FollowerFailed(e.fps, e.unit))
+                    elif (getattr(response, "follower_refused", False)
+                            and e.enable == S.FOLLOWER_STANDBY):
+                        # A refused standby leaves the follower as it was,
+                        # which the host no longer knows.
+                        self.dispatch(S.FollowerFailed(e.fps, e.unit))
                     elif getattr(response, "follower_refused", False):
                         # The firmware said no: it is known not to be
                         # following, which is not the same as unknown.
                         self.dispatch(S.FollowerApplied(
                             e.fps, e.unit, False))
                     else:
+                        # Standby (enable 2) is confirmed as not following.
                         self.dispatch(S.FollowerApplied(
-                            e.fps, e.unit, bool(e.enable)))
+                            e.fps, e.unit, e.enable == 1))
         elif isinstance(e, S.Pause):
             self._pause(e.reason)
         elif isinstance(e, S.ArmDeadline):

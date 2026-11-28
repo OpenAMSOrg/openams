@@ -87,6 +87,9 @@ LOAD_BUSY_TEXT = "OAMS is busy; retry"
 # --- follower directions (firmware convention) ---
 FOLLOWER_REVERSE = 0
 FOLLOWER_FORWARD = 1
+# oams_cmd_follower's enable for the follower standby (a unit that publishes
+# AMS_CAP_FOLLOWER_STANDBY): the follower rests and the loaded bay stays known.
+FOLLOWER_STANDBY = 2
 
 # --- top-level operating states ---
 OP_UNLOADED = "UNLOADED"
@@ -164,6 +167,9 @@ class LaneState:
     # None means a follower command failed; its physical state is unknown.
     following: Optional[bool] = False
     direction: int = FOLLOWER_FORWARD
+    # The follower rests in standby (FOLLOWER_STANDBY): a known stopped
+    # state, with following False. Dropped whenever following is not False.
+    standby: bool = False
     # Failed commands can target a unit after a completed op clears lane.unit.
     uncertain_follower_units: Tuple[Tuple[int, int], ...] = ()
     # runout sub-machine
@@ -918,6 +924,16 @@ def _stage_op_end(lane, now, ok):
 
 
 def _reduce_lane(lane, action, lw, now, fps, deadline):
+    nl, effects = _reduce_lane_inner(lane, action, lw, now, fps, deadline)
+    if nl.standby and (nl.following is not False or nl.op != OP_LOADED
+                       or nl.unit != lane.unit or nl.op_gen != lane.op_gen):
+        # Standby holds only while the follower is known to be off on the
+        # same loaded bay; a load, unload or calibration ends it.
+        nl = replace(nl, standby=False)
+    return nl, effects
+
+
+def _reduce_lane_inner(lane, action, lw, now, fps, deadline):
     op = lane.op
 
     # C2 §5.3 stage-announcement actions (OAMSM_STAGE). Pure, no effects; a
@@ -1129,7 +1145,9 @@ def _reduce_lane(lane, action, lw, now, fps, deadline):
     if isinstance(action, Follow):
         if lane.unit is None:
             return lane, []
-        nl = replace(lane, following=bool(action.enable),
+        # Standby is a known stopped state: following False, the bay kept.
+        nl = replace(lane, following=action.enable == 1,
+                     standby=action.enable == FOLLOWER_STANDBY,
                      direction=action.direction)
         return nl, [SetFollower(lane.unit, action.enable, action.direction, fps)]
 

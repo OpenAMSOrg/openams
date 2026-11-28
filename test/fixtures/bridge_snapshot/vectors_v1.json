@@ -392,6 +392,7 @@
        "attached": true,
        "configured": false,
        "heard": false,
+       "follower_standby": false,
        "latch": "none"
       },
       "configurations": 0,
@@ -548,6 +549,7 @@
        "attached": true,
        "configured": true,
        "heard": true,
+       "follower_standby": false,
        "latch": "none"
       },
       "configurations": 1,
@@ -724,6 +726,7 @@
        "attached": true,
        "configured": true,
        "heard": true,
+       "follower_standby": false,
        "latch": "none"
       },
       "configurations": 1,
@@ -914,6 +917,7 @@
        "attached": true,
        "configured": true,
        "heard": true,
+       "follower_standby": false,
        "latch": "none"
       },
       "configurations": 1,
@@ -1104,6 +1108,7 @@
        "attached": true,
        "configured": true,
        "heard": true,
+       "follower_standby": false,
        "latch": "none"
       },
       "configurations": 1,

@@ -282,6 +282,16 @@ class DecodeTests(unittest.TestCase):
         self.assertNotIn("motor_samples", decoded)
         self.assertNotIn("motor_samples", snap.allowlisted(decoded))
 
+    def test_a_resting_follower_shows_in_the_host_flags(self):
+        # Bridge 41: host bit 3, the loaded bay's follower is resting.
+        decoded = snap.decode_body(body(encode_unit(host=0x0F)))
+        self.assertEqual(decoded["units"][0]["host"],
+                         {"attached": True, "configured": True,
+                          "heard": True, "follower_standby": True,
+                          "latch": "none"})
+        self.assertIs(snap.allowlisted(decoded)["units"][0]["host"]
+                      ["follower_standby"], True)
+
     def test_rows_decode(self):
         decoded = snap.decode_body(body(
             encode_unit(), encode_unit(slot=1, uid=bytes.fromhex(
@@ -299,7 +309,9 @@ class DecodeTests(unittest.TestCase):
                          ("online", "ams2pro", "idle"))
         self.assertEqual(first["host"], {"attached": True,
                                          "configured": False,
-                                         "heard": False, "latch": "none"})
+                                         "heard": False,
+                                         "follower_standby": False,
+                                         "latch": "none"})
         self.assertIsNone(first["host_quiet_ms"])
         self.assertEqual(first["operation"], {"active": False, "kind": None})
         self.assertIsNone(first["fault_bay"])
@@ -308,6 +320,7 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(first["tag_suffix"], "N573")
         self.assertEqual(second["host"], {"attached": True,
                                           "configured": True, "heard": True,
+                                          "follower_standby": False,
                                           "latch": "emergency"})
         self.assertEqual(second["operation"], {"active": True,
                                                "kind": "unload"})

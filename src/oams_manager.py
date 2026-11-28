@@ -51,6 +51,14 @@ FOLLOWER_RETRY_BACKOFF = (5.0, 15.0, 45.0)
 # within seconds. OAMSM_UPDATE_HOLD keeps every follower off for the update;
 # a hold nobody released ends by itself after this long.
 UPDATE_HOLD_MAX_S = 600.0
+# A unit with AMS_CAP_FOLLOWER_STANDBY rests its follower between prints: the
+# manager arms it at every print start and resume, sends it again this often
+# while a print runs or is paused (so the unit never rests it on its own then),
+# and rests it in standby once a loaded lane has been settled this long
+# outside a print. A refused standby is tried again after these delays.
+FOLLOWER_REFRESH_S = 600.0
+FOLLOWER_REST_SETTLE_S = 30.0
+FOLLOWER_REST_RETRY_S = (30.0, 120.0)
 STOPPED_TEXT = S.STOPPED_TEXT
 
 # FPS change (as a fraction of full compression) that republishes a
@@ -910,7 +918,9 @@ class OAMSManager(oams_ext.ManagerHooks):
         every LOADED lane it feeds, through the bounded re-arm loop, as after a
         restart. A Cortex Bridge from firmware 28 picks the loaded bay up
         again from the unit's own sensors when asked; an older one refuses,
-        and the loop gives up after its tries as it does today."""
+        and the loop gives up after its tries as it does today. A unit that
+        can rest its follower (AMS_CAP_FOLLOWER_STANDBY) is re-armed only
+        while a print is printing or paused; otherwise it rests."""
         get_state = getattr(getattr(self, "runtime", None), "get_state", None)
         if get_state is None:
             return
@@ -922,17 +932,30 @@ class OAMSManager(oams_ext.ManagerHooks):
         gave_up = self.__dict__.setdefault("_follower_gave_up", set())
         printing = self._print_job_active(
             reactor.monotonic() if reactor is not None else 0.0)
+        holds = self._print_holds_follower(
+            reactor.monotonic() if reactor is not None else 0.0)
         for fps, lane in get_state().lanes.items():
-            if (lane.op == S.OP_LOADED and lane.unit is not None
-                    and lane.unit[0] == oams_idx and lane.following is not True):
-                gave_up.discard(fps)
-                # A lane is never "settled" while a print job runs, so the
-                # re-arm keeps the print's arming: a print resumed before
-                # the unit came back already queued it, and one running now
-                # needs it.
-                print_arm = printing or bool(
-                    (pending.get(fps) or {}).get("print"))
-                pending[fps] = {"tries": 0, "next": 0.0, "print": print_arm}
+            if (lane.op != S.OP_LOADED or lane.unit is None
+                    or lane.unit[0] != oams_idx):
+                continue
+            capable = self._standby_capable(lane)
+            if capable and not holds:
+                # Outside a print the follower of a unit that can rest it
+                # rests: standby, not a re-arm.
+                pending.pop(fps, None)
+                self._queue_standby([fps])
+                continue
+            if lane.following is True and not capable:
+                continue
+            gave_up.discard(fps)
+            # A lane is never "settled" while a print job runs, so the re-arm
+            # keeps the print's arming: a print resumed before the unit came
+            # back already queued it, and one running now needs it. A unit
+            # that can rest its follower is armed whatever the lane reads.
+            print_arm = printing or bool(
+                (pending.get(fps) or {}).get("print"))
+            pending[fps] = {"tries": 0, "next": 0.0, "print": print_arm,
+                            "force": capable}
 
     def check_unit_reachability(self, now):
         """Run the reachability rule now, e.g. when a unit reports its link
@@ -1095,6 +1118,10 @@ class OAMSManager(oams_ext.ManagerHooks):
         self._startup_resync_pending = False
         self.ready = True
         logging.info("OAMS: initial hardware snapshot resync complete")
+        # No print runs after a start: the followers that can rest, rest.
+        get_state = getattr(self.runtime, "get_state", None)
+        if get_state is not None:
+            self._queue_standby(list(get_state().lanes))
         self._queue_light_clears(list(self.oams))
         return True
 
@@ -1448,6 +1475,8 @@ class OAMSManager(oams_ext.ManagerHooks):
             self._forget_faults_of_ended_print(now)
             self._print_tick(now)
             self._reestablish_followers_after_restart()
+            self._refresh_followers(now)
+            self._rest_followers(now)
             self._check_fps_orientation(now)
             self._ext_monitor(now)
         except Exception:
@@ -1657,6 +1686,10 @@ class OAMSManager(oams_ext.ManagerHooks):
                         if lane.unit is not None else None)
         return {"op": lane.op, "group": lane.group, "unit": lane.unit,
                 "runout": lane.runout, "following": lane.following,
+                "follower": ("following" if lane.following
+                             else "unknown" if lane.following is None
+                             else "standby" if getattr(lane, "standby", False)
+                             else "off"),
                 "since": lane.since, "message": lane.message,
                 # UI API v1 additive fields (docs/UI_API.md); every field
                 # above is unchanged.
@@ -1817,11 +1850,22 @@ class OAMSManager(oams_ext.ManagerHooks):
         now = self.reactor.monotonic()
         if self._update_held(now):
             return
+        holds = self._print_holds_follower(now)
         for fps, lane in list(get_state().lanes.items()):
             rec = pending.get(fps)
-            if lane.op != S.OP_LOADED or lane.unit is None or lane.following is True:
+            # A print's arming of a unit that can rest its follower is sent
+            # even when the lane reads following: the unit may have rested
+            # it by itself.
+            forced = bool((rec or {}).get("force"))
+            if lane.op != S.OP_LOADED or lane.unit is None or (
+                    lane.following is True and not forced):
                 pending.pop(fps, None)
                 gave_up.discard(fps)
+                continue
+            if not holds and self._standby_capable(lane):
+                # Outside a print it rests instead (_rest_followers); a
+                # print's arming left over from a print that ended is moot.
+                pending.pop(fps, None)
                 continue
             if rec is None:
                 if lane.following is not None:
@@ -1852,6 +1896,7 @@ class OAMSManager(oams_ext.ManagerHooks):
                              " follower", fps)
                 pending.pop(fps, None)
                 gave_up.discard(fps)
+                self.__dict__.setdefault("_follower_refreshed", {})[fps] = now
                 continue
             logging.warning(
                 "OAMS: lane %s: the forward follower could not be"
@@ -1882,6 +1927,176 @@ class OAMSManager(oams_ext.ManagerHooks):
                 continue
             pending[fps] = rec
             rec["next"] = now + FOLLOWER_RETRY_BACKOFF[rec["tries"] - 1]
+
+    # ------------------------------------------------- follower standby
+
+    def _standby_capable(self, lane):
+        """Whether the lane's loaded unit can rest its follower in standby
+        (AMS_CAP_FOLLOWER_STANDBY). Every other unit keeps the follower as
+        before."""
+        units = getattr(self, "oam_by_idx", None) or {}
+        unit = units.get(lane.unit[0]) if lane.unit is not None else None
+        return bool(getattr(unit, "has_follower_standby", False))
+
+    def _print_holds_follower(self, now):
+        """A print that is printing or paused keeps its followers armed."""
+        return self._print_stats_state(now) in ("printing", "paused")
+
+    def _queue_standby(self, fps_names):
+        """Rest these lanes' followers once they are settled outside a print
+        (Klipper started, a unit came back, the update hold ended)."""
+        self.__dict__.setdefault("_standby_wanted", set()).update(fps_names)
+        gave_up = self.__dict__.setdefault("_standby_gave_up", set())
+        gave_up.difference_update(fps_names)
+
+    def _refresh_followers(self, now):
+        """While a print is printing or paused, send each following lane of
+        a unit that can rest its follower its forward follower again every
+        FOLLOWER_REFRESH_S, so the unit never rests it on its own during the
+        print (a long pause included). The update hold wins; a lane with a
+        flow or a re-arm of its own is left to them."""
+        stamps = self.__dict__.setdefault("_follower_refreshed", {})
+        get_state = getattr(getattr(self, "runtime", None), "get_state", None)
+        if (get_state is None or not self._print_holds_follower(now)
+                or self._update_held(now)):
+            stamps.clear()
+            return
+        pending = self.__dict__.setdefault("_follower_rearm", {})
+        for fps, lane in list(get_state().lanes.items()):
+            if (lane.op != S.OP_LOADED or lane.unit is None
+                    or lane.following is not True
+                    or lane.direction != S.FOLLOWER_FORWARD
+                    or fps in pending or not self._standby_capable(lane)):
+                stamps.pop(fps, None)
+                continue
+            last = stamps.get(fps)
+            if last is None:
+                stamps[fps] = now
+                continue
+            if (now - last < FOLLOWER_REFRESH_S
+                    or not self._print_arm_eligible(fps, lane)
+                    or not self._follower_unit_ok(fps, lane)):
+                continue
+            stamps[fps] = now
+            try:
+                self.runtime.dispatch(S.Follow(fps, 1, S.FOLLOWER_FORWARD))
+            except Exception:
+                logging.exception("OAMS: could not refresh the follower on"
+                                  " lane %s", fps)
+            after = get_state().lanes.get(fps)
+            if (self._follower_refusal(lane.unit) or after is None
+                    or after.following is not True):
+                # The print's bounded re-arm takes it from here.
+                pending[fps] = {"tries": 0, "next": 0.0, "print": True,
+                                "force": True}
+
+    def _rest_followers(self, now):
+        """Outside a print (print_stats neither printing nor paused), rest
+        the follower of a loaded lane of a unit that can: when the print
+        ends, when a load or unload flow ends with the lane loaded, when
+        Klipper starts, when the unit comes back, when the update hold ends,
+        and whenever the follower state is unknown. It waits until the lane
+        has been settled for FOLLOWER_REST_SETTLE_S (no G-code running, no
+        fault, the units reachable); an unknown follower rests as soon as the
+        lane is settled. Standby is a known stopped state, so the
+        lane stays settled. A follower started from the console outside a
+        print is left as it is. Never during a print, and the update hold
+        (which stopped every follower) wins."""
+        rest = self.__dict__.setdefault("_follower_rest", {})
+        wanted = self.__dict__.setdefault("_standby_wanted", set())
+        gave_up = self.__dict__.setdefault("_standby_gave_up", set())
+        seen = self.__dict__.setdefault("_follower_rest_seen", {})
+        get_state = getattr(getattr(self, "runtime", None), "get_state", None)
+        if get_state is None:
+            return
+        lanes = get_state().lanes
+        for fps, lane in lanes.items():
+            # A load or unload flow that ended with the lane loaded.
+            mark = (lane.op, lane.op_gen)
+            if seen.get(fps, mark) != mark and lane.op == S.OP_LOADED:
+                wanted.add(fps)
+            seen[fps] = mark
+        holds = self._print_holds_follower(now)
+        held = self.__dict__.get("_follower_print_held", False)
+        self._follower_print_held = holds
+        if holds:
+            rest.clear()
+            wanted.clear()
+            gave_up.clear()
+            return
+        if held:
+            # The print ended: complete, cancelled, an error.
+            wanted.update(lanes)
+            gave_up.clear()
+        if self._update_held(now):
+            rest.clear()
+            return
+        pending = self.__dict__.get("_follower_rearm", {})
+        for fps, lane in list(lanes.items()):
+            if (lane.op != S.OP_LOADED or lane.unit is None
+                    or not self._standby_capable(lane)):
+                rest.pop(fps, None)
+                wanted.discard(fps)
+                continue
+            needed = fps in wanted or (lane.following is None
+                                       and fps not in gave_up)
+            settled = (fps not in pending
+                       and self._motion_settled(fps, lane,
+                                                allow_unknown_follower=True)
+                       and not S._stage_macro_active(lane)
+                       and fps not in self.__dict__.get("_heat_waiting", ())
+                       and self._follower_unit_ok(fps, lane))
+            entry = rest.get(fps)
+            if not needed:
+                rest.pop(fps, None)
+                continue
+            if not settled:
+                if entry is not None:
+                    entry["due"] = None     # settles again first; tries kept
+                continue
+            if entry is None:
+                entry = rest[fps] = {"due": None, "tries": 0}
+            if entry["due"] is None:
+                # An unknown follower (after a start or a Reset) rests at
+                # once, so the lane is settled again; one a flow or a print
+                # left armed waits until no G-code has run for a while.
+                entry["due"] = now + (0.0 if lane.following is None
+                                      else FOLLOWER_REST_SETTLE_S)
+            if now < entry["due"]:
+                continue
+            entry["tries"] += 1
+            try:
+                self.runtime.dispatch(S.Follow(fps, S.FOLLOWER_STANDBY,
+                                               S.FOLLOWER_FORWARD))
+            except Exception:
+                logging.exception("OAMS: could not rest the follower on lane"
+                                  " %s", fps)
+            after = get_state().lanes.get(fps)
+            if (not self._follower_refusal(lane.unit) and after is not None
+                    and after.standby):
+                logging.info("OAMS: lane %s: the follower rests in standby",
+                             fps)
+                rest.pop(fps, None)
+                wanted.discard(fps)
+                gave_up.discard(fps)
+                continue
+            why = self._follower_refusal(lane.unit) or "no confirmation"
+            # Not resting: stop it, so the lane is in a known stopped state
+            # and stays usable, as after a refused re-arm.
+            self._stop_followers([fps])
+            if entry["tries"] > len(FOLLOWER_REST_RETRY_S):
+                logging.warning("OAMS: lane %s: the follower standby was not"
+                                " confirmed (%s); the follower is stopped"
+                                " instead until the next print, restart or"
+                                " reconnect", fps, why)
+                rest.pop(fps, None)
+                wanted.discard(fps)
+                gave_up.add(fps)
+                continue
+            logging.info("OAMS: lane %s: the follower standby was not"
+                         " confirmed (%s); stopped, trying again in %d s",
+                         fps, why, FOLLOWER_REST_RETRY_S[entry["tries"] - 1])
+            entry["due"] = now + FOLLOWER_REST_RETRY_S[entry["tries"] - 1]
 
     def _pause_for_follower(self, fps, lane):
         """Pause the print because the lane's forward follower could not be
@@ -1927,9 +2142,14 @@ class OAMSManager(oams_ext.ManagerHooks):
         pending = self.__dict__.setdefault("_follower_rearm", {})
         self.__dict__.setdefault("_follower_gave_up", set()).clear()
         for fps, lane in get_state().lanes.items():
-            if (lane.following is not True
+            capable = (lane.unit is not None
+                       and self._standby_capable(lane))
+            if ((lane.following is not True or capable)
                     and self._print_arm_eligible(fps, lane)):
-                pending[fps] = {"tries": 0, "next": 0.0, "print": True}
+                # A unit that can rest its follower is armed at every start
+                # and resume, whatever the lane reads.
+                pending[fps] = {"tries": 0, "next": 0.0, "print": True,
+                                "force": capable}
 
     def _follower_unknown_reason(self, lane):
         """Why a lane with `following` null withholds motion, or None."""
@@ -4346,7 +4566,14 @@ class OAMSManager(oams_ext.ManagerHooks):
             return True
         pending = self.__dict__.setdefault("_follower_rearm", {})
         gave_up = self.__dict__.setdefault("_follower_gave_up", set())
+        reactor = getattr(self, "reactor", None)
+        holds = self._print_holds_follower(
+            reactor.monotonic() if reactor is not None else 0.0)
         for fps, lane in get_state().lanes.items():
+            if (lane.op == S.OP_LOADED and lane.unit is not None
+                    and not holds and self._standby_capable(lane)):
+                self._queue_standby([fps])      # it rests instead
+                continue
             if (lane.op == S.OP_LOADED and lane.unit is not None
                     and lane.following is not True):
                 gave_up.discard(fps)

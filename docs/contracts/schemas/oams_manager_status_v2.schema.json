@@ -259,6 +259,15 @@
           ],
           "description": "EXISTS-v1. null: a follower command failed and the follower state is unknown (oams_state.py:89-90)."
         },
+        "follower": {
+          "enum": [
+            "following",
+            "off",
+            "standby",
+            "unknown"
+          ],
+          "description": "Additive. The follower state in words: following (following is true), unknown (following is null), standby (the follower rests between prints on a unit with AMS_CAP_FOLLOWER_STANDBY; following is false, the loaded bay stays known and the lane is settled), off otherwise."
+        },
         "since": {
           "type": "number",
           "description": "EXISTS-v1. Klipper reactor monotonic seconds of the last op transition."
