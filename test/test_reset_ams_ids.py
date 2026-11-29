@@ -80,6 +80,10 @@ def reset_manager(print_state="standby", loaded=False):
         for line in lines:
             mgr._ams_reset_deliver(line)
     mgr._start_ams_reset_worker = start_worker
+    # The new numbers once every AMS is back: what the relay answers, here.
+    mgr.numbers_after = {}
+    mgr._start_ams_reset_numbers = lambda: mgr._ams_reset_numbers(
+        "after", mgr.numbers_after)
     return mgr, unit, state, gcode
 
 
@@ -278,7 +282,81 @@ class ResetStatusTests(unittest.TestCase):
         mgr, _, _, _ = reset_manager()
         self.assertEqual(self.status(mgr), {
             "state": "idle", "reason": None, "message": None,
-            "units_back": [], "units_missing": [], "available": False})
+            "units_back": [], "units_missing": [], "units": {},
+            "available": False})
+
+    def named(self):
+        """A reset of two AMS, one of them oams.cfg's unit oams1 (its MCU
+        `ams2` on the bridge port of B), the other not in the config."""
+        mgr, unit, _, gcode = reset_manager()
+        unit.mcu = types.SimpleNamespace(get_name=lambda: "ams2")
+        configfile = types.SimpleNamespace(get_status=lambda eventtime: {
+            "settings": {"mcu ams2": {"serial": "/dev/oams/" + B},
+                         "mcu": {"serial": "/dev/serial/by-id/usb-x"}}})
+        lookup = mgr.printer.lookup_object
+
+        def lookup_object(name, *default):
+            if name == "configfile":
+                return configfile
+            return lookup(name, *default)
+        mgr.printer.lookup_object = lookup_object
+        relay_status(mgr, online=[A, B])
+        mgr.relay_end = False
+        return mgr, gcode
+
+    def test_each_unit_is_named_as_oams_cfg_names_it(self):
+        mgr, gcode = self.named()
+        run(mgr, CONFIRM=1)
+        family = manager_mod.ams_family.profile(
+            mgr.topo.family_of("oams1"))["display_name"]
+        self.assertEqual(self.status(mgr)["units"], {
+            A: {"name": None, "family": None, "index_before": None,
+                "index_after": None},
+            B: {"name": "oams1", "family": family, "index_before": None,
+                "index_after": None}})
+        # The numbers they had, from the bridge's snapshot, and a family for
+        # the AMS oams.cfg does not name.
+        mgr._ams_reset_deliver({"status": "numbers", "phase": "before",
+                                "units": {A: {"index": 1, "family": "AMS HT"},
+                                          B: {"index": 0, "family": "x"},
+                                          "cccccccccccc": {"index": 2}}})
+        units = self.status(mgr)["units"]
+        self.assertEqual((units[A]["index_before"], units[A]["family"]),
+                         (1, "AMS HT"))
+        self.assertEqual((units[B]["index_before"], units[B]["family"]),
+                         (0, family))
+        self.assertNotIn("cccccccccccc", units)
+        mgr._ams_reset_deliver({"status": "power-cycle", "ok": True,
+                                "message": ams_reset.POWER_CYCLE_TEXT})
+        relay_status(mgr, offline=[A, B])
+        mgr._ams_reset_poll()
+        relay_status(mgr, online=[B], offline=[A])
+        mgr._ams_reset_poll()
+        self.assertIn("OpenAMS: %s (oams1) is back (1 of 2)" % family,
+                      gcode.info)
+        # Once every AMS is back: the numbers they got.
+        mgr.numbers_after = {A: {"index": 0, "family": "AMS HT"},
+                             B: {"index": 1, "family": None}}
+        relay_status(mgr, online=[A, B])
+        mgr._ams_reset_poll()
+        self.assertIn("OpenAMS: AMS HT is back (2 of 2)", gcode.info)
+        units = self.status(mgr)["units"]
+        self.assertEqual(self.status(mgr)["state"], "done")
+        self.assertEqual((units[A]["index_before"], units[A]["index_after"]),
+                         (1, 0))
+        self.assertEqual((units[B]["index_before"], units[B]["index_after"]),
+                         (0, 1))
+
+    def test_the_names_stay_while_the_units_are_gone(self):
+        mgr, _ = self.named()
+        run(mgr, CONFIRM=1)
+        before = self.status(mgr)["units"]
+        # Klipper loses the AMS: what it knows of them may change, the
+        # reset's own record does not.
+        mgr.oams = {}
+        mgr._ams_reset_deliver({"status": "power-cycle", "ok": True,
+                                "message": ams_reset.POWER_CYCLE_TEXT})
+        self.assertEqual(self.status(mgr)["units"], before)
 
     def test_available_follows_the_relays_bridge(self):
         mgr, _, _, _ = reset_manager()
@@ -335,14 +413,14 @@ class ResetStatusTests(unittest.TestCase):
         self.assertEqual((status["state"], status["units_back"],
                           status["units_missing"]),
                          ("power_cycle", [B], [A]))
-        self.assertIn("OpenAMS: AMS %s is back (1 of 2)" % B, gcode.info)
+        self.assertIn("OpenAMS: %s is back (1 of 2)" % B, gcode.info)
         relay_status(mgr, online=[A, B])
         mgr._ams_reset_poll()
         status = self.status(mgr)
         self.assertEqual((status["state"], status["units_back"],
                           status["units_missing"]), ("done", [A, B], []))
         self.assertIn("FIRMWARE_RESTART", status["message"])
-        self.assertIn("OpenAMS: AMS %s is back (2 of 2)" % A, gcode.info)
+        self.assertIn("OpenAMS: %s is back (2 of 2)" % A, gcode.info)
         self.assertTrue(any("Every AMS is back" in line
                             for line in gcode.info))
 

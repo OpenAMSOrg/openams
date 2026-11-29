@@ -72,7 +72,7 @@ FOLLOWER_REFRESH_S = 600.0
 FOLLOWER_REST_SETTLE_S = 30.0
 # OAMSM_RESET_AMS_IDS waits this long for the relay to say whether the bridge
 # took the reset; what follows is reported as it comes.
-AMS_RESET_ANSWER_WAIT_S = 10.0
+AMS_RESET_ANSWER_WAIT_S = 15.0
 # How often the relay's status file is read for printer.oams_manager.ams_reset:
 # whether the bridge can reset, and, during a reset, which AMS are back.
 AMS_RESET_POLL_S = 10.0
@@ -4590,7 +4590,8 @@ class OAMSManager(oams_ext.ManagerHooks):
         online = list((self.__dict__.get("_ams_reset_relay") or {})
                       .get("online", ()))
         self._ams_reset_set("running", message=ams_reset_protocol.USER_TEXT,
-                            expected=online)
+                            expected=online,
+                            units=self._ams_reset_units(online))
         waiter = self._ams_reset_waiter = []
         self._ams_reset_running = True
         self._start_ams_reset_worker()
@@ -4655,6 +4656,9 @@ class OAMSManager(oams_ext.ManagerHooks):
 
         def run():
             try:
+                # The numbers they had, for "number 0 (was 1)" at the end.
+                deliver({"status": "numbers", "phase": "before",
+                         "units": ams_reset_protocol.ask_numbers(run_dir)})
                 ams_reset_protocol.ask_relay(
                     run_dir, on_line=deliver,
                     timeout=AMS_RESET_ANSWER_WAIT_S + 80.0)
@@ -4674,6 +4678,9 @@ class OAMSManager(oams_ext.ManagerHooks):
     def _ams_reset_deliver(self, line):
         """On the reactor: one line from the relay about the reset, or its
         end (the worker is done)."""
+        if line.get("status") == "numbers":
+            self._ams_reset_numbers(line.get("phase"), line.get("units"))
+            return
         end = line.get("status") == "end"
         if end:
             self._ams_reset_running = False
@@ -4722,14 +4729,14 @@ class OAMSManager(oams_ext.ManagerHooks):
                         "failed")
 
     def _ams_reset_set(self, state, reason=None, message=None,
-                       expected=None):
+                       expected=None, units=None):
         rec = self.__dict__.setdefault("_ams_reset", {
             "state": "idle", "reason": None, "message": None, "expected": [],
-            "gone": set(), "back": [], "missing": []})
+            "gone": set(), "back": [], "missing": [], "units": {}})
         rec.update(state=state, reason=reason, message=message)
         if expected is not None:
             rec.update(expected=sorted(expected), gone=set(), back=[],
-                       missing=[])
+                       missing=[], units=dict(units or {}))
         if state == "power_cycle":
             rec.update(gone=set(), back=[], missing=list(rec["expected"]))
         return rec
@@ -4750,6 +4757,80 @@ class OAMSManager(oams_ext.ManagerHooks):
                                            "lane-loaded", "unknown")
             self._ams_reset_set("failed" if started else "refused",
                                 reason=line.get("message") or status)
+
+    def _ams_reset_units(self, uids):
+        """What a person knows of each AMS, by its bridge port id, taken when
+        the reset starts (the AMS leave Klipper meanwhile): its name in
+        oams.cfg, its family as a person says it, and its number on the
+        bridge before and after (filled in as they are learned)."""
+        known = {}
+        try:
+            settings = self.printer.lookup_object("configfile").get_status(
+                self.reactor.monotonic()).get("settings") or {}
+        except Exception:
+            settings = {}
+        for name, oam in sorted((getattr(self, "oams", None) or {}).items()):
+            mcu = getattr(oam, "mcu", None)
+            try:
+                mcu_name = mcu.get_name() if mcu is not None else None
+            except Exception:
+                mcu_name = None
+            if not mcu_name:
+                continue
+            section = settings.get("mcu" if mcu_name == "mcu"
+                                   else "mcu " + mcu_name) or {}
+            serial = str(section.get("serial") or "")
+            uid = serial.rsplit("/", 1)[-1]
+            if not serial.startswith("/dev/oams/") or len(uid) != 12:
+                continue
+            try:
+                family = ams_family.profile(
+                    self.topo.family_of(name)).get("display_name")
+            except Exception:
+                family = None
+            known[uid] = {"name": name, "family": family}
+        return {uid: {"name": known.get(uid, {}).get("name"),
+                      "family": known.get(uid, {}).get("family"),
+                      "index_before": None, "index_after": None}
+                for uid in uids}
+
+    def _ams_reset_numbers(self, phase, numbers):
+        """The bridge's numbers of the AMS, from its support snapshot: the
+        ones they had (phase "before") or got (phase "after")."""
+        rec = self.__dict__.get("_ams_reset")
+        if rec is None or not isinstance(numbers, dict):
+            return
+        key = "index_before" if phase == "before" else "index_after"
+        for uid, entry in rec.get("units", {}).items():
+            got = numbers.get(uid)
+            if not isinstance(got, dict):
+                continue
+            entry[key] = got.get("index")
+            if not entry.get("family"):
+                entry["family"] = got.get("family")
+
+    def _start_ams_reset_numbers(self):
+        """Once every AMS is back: their new numbers, on a thread of its own
+        (the control socket blocks)."""
+        reactor = self.reactor
+        run_dir = self._ams_reset_run_dir()
+
+        def run():
+            numbers = ams_reset_protocol.ask_numbers(run_dir)
+            reactor.register_async_callback(
+                lambda eventtime: self._ams_reset_numbers("after", numbers))
+
+        threading.Thread(target=run, name="openams-ams-reset-numbers",
+                         daemon=True).start()
+
+    def _ams_reset_label(self, uid):
+        """An AMS as a person knows it: "AMS 2 Pro (ams2)", else its id."""
+        entry = ((self.__dict__.get("_ams_reset") or {}).get("units")
+                 or {}).get(uid) or {}
+        name, family = entry.get("name"), entry.get("family")
+        if name and family:
+            return "%s (%s)" % (family, name)
+        return name or family or uid
 
     def _ams_reset_run_dir(self):
         return getattr(self, "ams_reset_run_dir", ams_reset_protocol.RUN_DIR)
@@ -4809,8 +4890,9 @@ class OAMSManager(oams_ext.ManagerHooks):
                       if uid in online and uid in rec["gone"])
         for uid in back:
             if uid not in rec["back"]:
-                self._ams_reset_respond("AMS %s is back (%d of %d)"
-                                        % (uid, len(back), len(expected)))
+                self._ams_reset_respond("%s is back (%d of %d)"
+                                        % (self._ams_reset_label(uid),
+                                           len(back), len(expected)))
         rec["back"] = back
         rec["missing"] = sorted(set(expected) - set(back))
         if expected and not rec["missing"]:
@@ -4818,6 +4900,7 @@ class OAMSManager(oams_ext.ManagerHooks):
                        "Klipper to them.")
             self._ams_reset_set("done", message=message)
             self._ams_reset_respond(message)
+            self._start_ams_reset_numbers()
 
     def _ams_reset_status(self):
         """printer.oams_manager.ams_reset."""
@@ -4828,6 +4911,8 @@ class OAMSManager(oams_ext.ManagerHooks):
                 "message": rec.get("message"),
                 "units_back": list(rec.get("back", ())),
                 "units_missing": list(rec.get("missing", ())),
+                "units": {uid: dict(entry) for uid, entry
+                          in (rec.get("units") or {}).items()},
                 "available": bool(relay.get("available"))}
 
     def _print_stats_state(self, now):

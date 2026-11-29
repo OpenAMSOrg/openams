@@ -281,6 +281,53 @@ class AskRelay(unittest.TestCase):
                 ams_reset.ask_relay(directory)
 
 
+class AskNumbers(unittest.TestCase):
+    """The AMS numbers on the bridge, from its support snapshot through the
+    relay: what the reset shows as "number 0 (was 1)"."""
+
+    def serve(self, reply):
+        import socket
+        import threading
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(Path(directory.name) / "control.sock"))
+        server.listen(1)
+        asked = []
+
+        def run():
+            connection, _ = server.accept()
+            asked.append(json.loads(connection.recv(4096)))
+            connection.sendall((json.dumps(reply) + "\n").encode())
+            connection.close()
+            server.close()
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.addCleanup(thread.join)
+        return directory.name, asked
+
+    def test_each_unit_with_its_number_and_family(self):
+        run_dir, asked = self.serve({"event": "support_snapshot", "ok": True, "snapshot": {"units": [
+            {"uid": "aaaaaaaaaaaa", "index": 0, "family": "ams2pro"},
+            {"uid": "bbbbbbbbbbbb", "index": 128, "family": "ams_ht"},
+            {"uid": "cccccccccccc", "index": 1, "family": "unknown"},
+            {"uid": "short", "index": 2}, {"uid": "dddddddddddd", "index": True},
+            "not a unit"]}})
+        self.assertEqual(ams_reset.ask_numbers(run_dir), {
+            "aaaaaaaaaaaa": {"index": 0, "family": "AMS 2 Pro"},
+            "bbbbbbbbbbbb": {"index": 128, "family": "AMS HT"},
+            "cccccccccccc": {"index": 1, "family": None}})
+        self.assertEqual(asked, [{"method": "support_snapshot"}])
+
+    def test_nothing_when_the_bridge_or_the_relay_cannot_say(self):
+        run_dir, _ = self.serve({"event": "support_snapshot", "ok": False,
+                                 "error": "unsupported-firmware"})
+        self.assertEqual(ams_reset.ask_numbers(run_dir), {})
+        with tempfile.TemporaryDirectory() as empty:
+            self.assertEqual(ams_reset.ask_numbers(empty), {})
+
+
 BEFORE = {"state": "running", "bridge": {"image": "production"},
           "firmware": {"state": "known", "version": 42},
           "units": [{"uid": "aaaaaaaaaaaa", "online": True},

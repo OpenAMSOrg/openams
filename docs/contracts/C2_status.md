@@ -732,6 +732,7 @@ here.
 | `message` | string | yes | the text for the user in this state (the reset's text while `running`, the power-cycle step, the `done` step); `null` when idle, refused or failed |
 | `units_back` | array of AMS ids (12 hex digits, the `/dev/oams/<id>` name) | no | during `power_cycle` and at `done`: the AMS that went offline and are back online; `[]` otherwise |
 | `units_missing` | array of AMS ids | no | during `power_cycle`: the AMS that were online when it started and are not back yet; `[]` otherwise |
+| `units` | object, AMS id → `{name, family, index_before, index_after}` | no | each AMS that was online when the reset started, as a person knows it, taken then (the AMS leave Klipper meanwhile): `name` its unit name in oams.cfg (`ams2`), `family` its family as a person says it (`AMS 2 Pro`), `index_before` and `index_after` its number on the bridge before and after the reset. Each is `null` when not known: an AMS not in oams.cfg has no name, and the numbers come from the bridge's support snapshot, the new one once every AMS is back. `{}` until a reset starts |
 | `available` | bool | no | the bridge relay runs here and its bridge can reset (a production bridge on firmware 42 or later); read from the relay's status file every 10 s (every second during a reset) |
 
 ## 5. Semantics

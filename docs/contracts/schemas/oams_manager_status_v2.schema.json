@@ -116,7 +116,7 @@
       "type": "object",
       "description": "NEW-v2 (additive). The AMS numbering reset behind a Cortex Bridge (OAMSM_RESET_AMS_IDS CONFIRM=1, C2 section 4.11); every AMS is reset at once (one daisy-chained cable).",
       "additionalProperties": false,
-      "required": ["state", "reason", "message", "units_back", "units_missing", "available"],
+      "required": ["state", "reason", "message", "units_back", "units_missing", "units", "available"],
       "properties": {
         "state": {
           "enum": ["idle", "running", "power_cycle", "done", "refused", "failed"]
@@ -134,6 +134,21 @@
         "units_missing": {
           "type": "array",
           "items": {"type": "string", "pattern": "^[0-9a-f]{12}$"}
+        },
+        "units": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[0-9a-f]{12}$"},
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "family", "index_before", "index_after"],
+            "properties": {
+              "name": {"type": ["string", "null"]},
+              "family": {"type": ["string", "null"]},
+              "index_before": {"type": ["integer", "null"], "minimum": 0},
+              "index_after": {"type": ["integer", "null"], "minimum": 0}
+            }
+          }
         },
         "available": {
           "type": "boolean"

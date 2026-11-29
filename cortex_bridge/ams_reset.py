@@ -87,16 +87,19 @@ def supported(status) -> bool:
             and version >= MIN_FIRMWARE)
 
 
-def ask_relay(run_dir, *, on_line=None, timeout: float = 120.0) -> dict:
-    """Send {"method": "ams_reset_ids"} to the relay's control socket and
-    return its last reply line, calling ``on_line`` with each. Raises OSError
-    when the relay does not answer and ValueError for a reply that is not
-    JSON."""
+# The family a support snapshot names, as a person knows it.
+FAMILY_NAMES = {"ams1": "AMS 1", "ams2pro": "AMS 2 Pro", "ams_ht": "AMS HT"}
+
+
+def _request(run_dir, request, *, on_line=None, timeout: float) -> dict:
+    """One request to the relay's control socket: its last reply line, with
+    ``on_line`` called for each. Raises OSError when the relay does not
+    answer and ValueError for a reply that is not JSON."""
     path = os.path.join(str(run_dir), "control.sock")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect(path)
-        sock.sendall((json.dumps({"method": METHOD}) + "\n").encode("utf-8"))
+        sock.sendall((json.dumps(request) + "\n").encode("utf-8"))
         buffer, last = b"", {}
         while True:
             chunk = sock.recv(65536)
@@ -111,3 +114,35 @@ def ask_relay(run_dir, *, on_line=None, timeout: float = 120.0) -> dict:
                 if on_line is not None:
                     on_line(last)
         return last
+
+
+def ask_relay(run_dir, *, on_line=None, timeout: float = 120.0) -> dict:
+    """Send {"method": "ams_reset_ids"} to the relay's control socket and
+    return its last reply line, calling ``on_line`` with each. Raises OSError
+    when the relay does not answer and ValueError for a reply that is not
+    JSON."""
+    return _request(run_dir, {"method": METHOD}, on_line=on_line,
+                    timeout=timeout)
+
+
+def ask_numbers(run_dir, *, timeout: float = 4.0) -> dict:
+    """{id: {"index": n, "family": "AMS HT" or None}} for each AMS the
+    bridge's support snapshot lists, its number on the bridge included; {}
+    when the relay or the bridge cannot say."""
+    try:
+        reply = _request(run_dir, {"method": "support_snapshot"},
+                         timeout=timeout)
+    except (OSError, ValueError):
+        return {}
+    snapshot = reply.get("snapshot") if reply.get("ok") else None
+    out = {}
+    for unit in (snapshot or {}).get("units") or []:
+        if not isinstance(unit, dict):
+            continue
+        uid, index = str(unit.get("uid") or ""), unit.get("index")
+        if len(uid) != 12 or not isinstance(index, int) or \
+                isinstance(index, bool):
+            continue
+        out[uid] = {"index": index,
+                    "family": FAMILY_NAMES.get(str(unit.get("family")))}
+    return out

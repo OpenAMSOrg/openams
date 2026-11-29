@@ -329,8 +329,9 @@ text to show. A refusal is a command error with the reason. Then follow
 `oams_manager.ams_reset` (C2 §4.11): `state` goes `running`, `power_cycle`
 (every AMS is offline: the user switches each one off and on again, one at a
 time), then `done` once every AMS that was online is back; `units_back` and
-`units_missing` list the AMS by id meanwhile, and `message` carries the text
-for each step. `refused` and `failed` carry a `reason`. Klipper loses every
+`units_missing` list the AMS by id meanwhile, `units` says what each id is
+(its oams.cfg name, its family, its number on the bridge before and after),
+and `message` carries the text for each step. `refused` and `failed` carry a `reason`. Klipper loses every
 AMS during the reset; at `done`, run `FIRMWARE_RESTART`.
 
 ## Cortex Bridge firmware
