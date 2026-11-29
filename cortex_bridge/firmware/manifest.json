@@ -2,6 +2,13 @@
  "schema": 1,
  "packages": [
   {
+   "version": 43,
+   "file": "bridge-43.oac2",
+   "sha256": "4c0977098e493c240a5286ba0ccbff344b0315f6e883f313b099f3fe345a0bf2",
+   "released": "2026-11-29",
+   "notes": "Fixes follower standby from bridge firmware 41 and 42. With follower_standby: True in [oams_manager] (standby stays off unless you turn it on), the AMS follower rests only while Klipper's idle timeout has the motors off and comes back with any activity, and an AMS in standby keeps reacting to newly inserted filament and keeps working normally after it is switched off and on."
+  },
+  {
    "version": 42,
    "file": "bridge-42.oac2",
    "sha256": "24e25a1f4c711464796478f3b872fdfe48df324f1bf64f971571fdec7682e917",

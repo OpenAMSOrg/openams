@@ -45,6 +45,7 @@ from .oams_state import (
     FOLLOWER_REVERSE,
     FOLLOWER_FORWARD,
     FOLLOWER_STANDBY,
+    FOLLOWER_STANDBY_FIXED,
     POLL_INTERVAL,
     OAMS_ACTION_TIMEOUT,
 )
@@ -2981,12 +2982,26 @@ class OAMS(oams_ext.UnitHooks):
 
     @property
     def has_follower_standby(self):
-        """True only for a firmware that reports AMS_CAP_FOLLOWER_STANDBY=1:
-        its follower can rest between prints with the loaded bay kept."""
+        """True only for a firmware that reports AMS_CAP_FOLLOWER_STANDBY
+        (1 or more): its follower can rest between prints with the loaded bay
+        kept."""
         caps = getattr(self, "capabilities", None) or {}
         return caps.get("follower_standby") is True
 
+    @property
+    def follower_standby_level(self):
+        """0 without follower standby, else the AMS_CAP_FOLLOWER_STANDBY
+        value: 1 for Cortex Bridge firmware 41 and 42, whose standby is never
+        sent, 2 (oams_state.FOLLOWER_STANDBY_FIXED) from firmware 43."""
+        caps = getattr(self, "capabilities", None) or {}
+        level = caps.get("follower_standby_level")
+        if type(level) is int:
+            return level
+        return 1 if caps.get("follower_standby") is True else 0
+
     FOLLOWER_STANDBY_REFUSAL = "this unit has no follower standby"
+    FIRST_FOLLOWER_STANDBY_REFUSAL = (
+        "this unit's follower standby needs Cortex Bridge firmware 43")
 
     #: How long an enable request waits for the firmware's reply. A forward
     #: follower is answered at once.
@@ -3012,7 +3027,8 @@ class OAMS(oams_ext.UnitHooks):
         and a firmware that sends no reply return None, as before.
 
         `enable` FOLLOWER_STANDBY (2) rests the follower with the loaded bay
-        kept, on a unit that publishes AMS_CAP_FOLLOWER_STANDBY; it moves
+        kept, on a unit that publishes AMS_CAP_FOLLOWER_STANDBY 2 or more
+        (Cortex Bridge firmware 43; 1 is refused unsent); it moves
         nothing, so it needs no motion permission, and the unit answers it
         as stopped."""
         if enable == FOLLOWER_STANDBY:
@@ -3071,6 +3087,13 @@ class OAMS(oams_ext.UnitHooks):
             self.follower_refusal = self.FOLLOWER_STANDBY_REFUSAL
             return FollowerResult(refused=True,
                                   reason=self.FOLLOWER_STANDBY_REFUSAL)
+        if self.follower_standby_level < FOLLOWER_STANDBY_FIXED:
+            # Nor to one with only the first standby (Cortex Bridge firmware
+            # 41 and 42), which made an AMS 2 Pro stop reacting to newly
+            # inserted filament.
+            self.follower_refusal = self.FIRST_FOLLOWER_STANDBY_REFUSAL
+            return FollowerResult(refused=True,
+                                  reason=self.FIRST_FOLLOWER_STANDBY_REFUSAL)
         if self.oams_follower_cmd is None:
             return None
         self.follower_refusal = None

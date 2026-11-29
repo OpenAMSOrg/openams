@@ -90,6 +90,10 @@ FOLLOWER_FORWARD = 1
 # oams_cmd_follower's enable for the follower standby (a unit that publishes
 # AMS_CAP_FOLLOWER_STANDBY): the follower rests and the loaded bay stays known.
 FOLLOWER_STANDBY = 2
+# The AMS_CAP_FOLLOWER_STANDBY value from which standby is used (with
+# `follower_standby: True`): Cortex Bridge firmware 43. A unit reporting 1
+# (firmware 41 and 42) is never sent standby; its follower stays armed.
+FOLLOWER_STANDBY_FIXED = 2
 
 # --- top-level operating states ---
 OP_UNLOADED = "UNLOADED"

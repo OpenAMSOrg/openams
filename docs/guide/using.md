@@ -53,18 +53,25 @@ If a load reaches the toolhead but the extruder macro fails, OpenAMS says so
 not unwind. Leaving the filament loaded with its follower armed is safer
 than a blind rewind.
 
-Follower standby is off by default for now: the follower stays armed while
-a lane is loaded, as it did before bridge firmware 41. With standby on, an
-AMS 2 Pro stopped reacting to newly inserted filament between prints. To try
-it anyway, set `follower_standby: True` in `[oams_manager]` and restart
-Klipper.
+Follower standby is off by default: the follower stays armed while a lane
+is loaded, as it did before bridge firmware 41. To turn it on, set
+`follower_standby: True` in `[oams_manager]` and restart Klipper. It needs
+Cortex Bridge firmware 43 or later. A unit on bridge firmware 41 or 42 is
+never sent standby, because its standby made an AMS 2 Pro stop reacting to
+newly inserted filament: with `follower_standby: True`, Klipper's log and the
+printer's warnings say `<unit>: follower standby needs Cortex Bridge firmware
+43; the follower stays armed` once per start, and its follower stays armed.
 
-With `follower_standby: True`, on a unit with follower standby (a Cortex
-Bridge that publishes `AMS_CAP_FOLLOWER_STANDBY`), the follower rests whenever the printer is not
-printing, loading or unloading: once no G-code has run for about 30 s after a
-print ends or a load or unload finishes, and when Klipper starts or the unit
-reconnects. The loaded bay stays known.
-Starting or resuming a print arms it again, and a paused print keeps it armed.
+With standby on, the follower of a loaded lane rests when Klipper's idle
+timeout turns the motors off (`timeout:` in `[idle_timeout]`, 10 minutes by
+default). The loaded bay stays known. Anything that uses the printer again
+arms it before its first move runs: a print start or resume, a manual move
+or extrusion, a macro. A paused print keeps it armed, even when the idle
+timeout runs out during the pause. Loads and unloads arm it as always. While
+it is armed, OpenAMS sends it again every 10 minutes, so the unit never rests
+it on its own. When Klipper starts with a lane loaded, the follower rests if
+the printer is idle and is armed otherwise.
+
 The `oams_manager` status shows each lane's `follower` as `following`, `off`,
 `standby` or `unknown`.
 

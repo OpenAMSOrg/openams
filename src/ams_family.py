@@ -398,6 +398,12 @@ def resolve_capabilities(configured, constants):
                 continue
     if reasons:
         result["op_reasons"] = reasons
+    # Which follower standby the unit has: 1 is the first one (Cortex Bridge
+    # firmware 41 and 42), which OpenAMS never uses, 2 the reworked one
+    # (Cortex Bridge firmware 43), used with `follower_standby: True`.
+    if "AMS_CAP_FOLLOWER_STANDBY" in constants:
+        result["follower_standby_level"] = max(0, _int_constant(
+            constants, "AMS_CAP_FOLLOWER_STANDBY", 0))
     for field, constant in (
             ("ptfe_calibration_default_max_clicks",
              "AMS_PTFE_CALIBRATION_DEFAULT_MAX_CLICKS"),

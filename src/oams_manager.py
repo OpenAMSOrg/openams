@@ -63,13 +63,18 @@ FOLLOWER_RETRY_BACKOFF = (5.0, 15.0, 45.0)
 # within seconds. OAMSM_UPDATE_HOLD keeps every follower off for the update;
 # a hold nobody released ends by itself after this long.
 UPDATE_HOLD_MAX_S = 600.0
-# A unit with AMS_CAP_FOLLOWER_STANDBY rests its follower between prints: the
-# manager arms it at every print start and resume, sends it again this often
-# while a print runs or is paused (so the unit never rests it on its own then),
-# and rests it in standby once a loaded lane has been settled this long
-# outside a print. A refused standby is tried again after these delays.
+# With `follower_standby: True`, a unit whose bridge reports the reworked
+# standby (Cortex Bridge firmware 43) rests its follower
+# while Klipper's idle_timeout reads Idle (the motors off) and no print is
+# printing or paused. The manager arms it again as soon as the printer leaves
+# Idle, and at every print start and resume, and sends it again this often
+# while it is wanted armed, so the unit never rests it on its own then (its
+# own rest comes after 30 minutes without one). A refused standby is tried
+# again after FOLLOWER_REST_RETRY_S.
 FOLLOWER_REFRESH_S = 600.0
-FOLLOWER_REST_SETTLE_S = 30.0
+# The fast arming that follows idle_timeout leaving Idle waits this long for
+# a monitor tick that is busy with a unit to finish.
+FOLLOWER_ARM_BUSY_RETRY_S = 0.02
 # OAMSM_RESET_AMS_IDS waits this long for the relay to say whether the bridge
 # took the reset; what follows is reported as it comes.
 AMS_RESET_ANSWER_WAIT_S = 15.0
@@ -275,8 +280,11 @@ class OAMSManager(oams_ext.ManagerHooks):
         # appear in the config; lower = snappier runout reaction, more CPU.
         self.monitor_interval = config.getfloat(
             "monitor_interval", S.MONITOR_INTERVAL, above=0.0)
-        # Follower standby is off unless asked for: with it on, an AMS 2 Pro
-        # stopped reacting to newly inserted filament between prints.
+        # Follower standby is off unless asked for, and then used only on a
+        # unit whose bridge reports the reworked standby (Cortex Bridge
+        # firmware 43). The first one (firmware 41 and 42) made an AMS 2 Pro
+        # stop reacting to newly inserted filament between prints; it is
+        # never used.
         self.follower_standby_enabled = config.getboolean(
             "follower_standby", False)
         self._ext_init(config)
@@ -391,6 +399,10 @@ class OAMSManager(oams_ext.ManagerHooks):
                                             self._handle_disconnect)
         self.printer.register_event_handler("gcode:command_error",
                                             self._handle_command_error)
+        # The printer leaving Idle arms the followers that rest, before the
+        # first move runs (_handle_idle_timeout_printing).
+        self.printer.register_event_handler("idle_timeout:printing",
+                                            self._handle_idle_timeout_printing)
         for event in MENU_STOP_EVENTS:
             self.printer.register_event_handler(event, self._menu_stop)
         # A newly loaded print file starts with no remembered group.
@@ -942,8 +954,9 @@ class OAMSManager(oams_ext.ManagerHooks):
         restart. A Cortex Bridge from firmware 28 picks the loaded bay up
         again from the unit's own sensors when asked; an older one refuses,
         and the loop gives up after its tries as it does today. A unit that
-        can rest its follower (AMS_CAP_FOLLOWER_STANDBY) is re-armed only
-        while a print is printing or paused; otherwise it rests."""
+        uses standby is re-armed only while the followers are wanted armed
+        (the printer not Idle, or a print printing or paused); while the
+        printer is Idle it rests."""
         get_state = getattr(getattr(self, "runtime", None), "get_state", None)
         if get_state is None:
             return
@@ -953,18 +966,21 @@ class OAMSManager(oams_ext.ManagerHooks):
             return      # the release re-arms the loaded lanes
         pending = self.__dict__.setdefault("_follower_rearm", {})
         gave_up = self.__dict__.setdefault("_follower_gave_up", set())
-        printing = self._print_job_active(
-            reactor.monotonic() if reactor is not None else 0.0)
-        holds = self._print_holds_follower(
-            reactor.monotonic() if reactor is not None else 0.0)
+        now = reactor.monotonic() if reactor is not None else 0.0
+        # G-code running (a print, a manual extrusion) leaves the lane
+        # unsettled, so the re-arm is sent the way a print's arming is.
+        printing = self._print_job_active(now) or (
+            getattr(self, "idle_timeout", None) is not None
+            and self._is_printing(now))
+        active = self._followers_active(now)
         for fps, lane in get_state().lanes.items():
             if (lane.op != S.OP_LOADED or lane.unit is None
                     or lane.unit[0] != oams_idx):
                 continue
             capable = self._standby_capable(lane)
-            if capable and not holds:
-                # Outside a print the follower of a unit that can rest it
-                # rests: standby, not a re-arm.
+            if capable and not active:
+                # While the printer is Idle the follower of a unit that uses
+                # standby rests: standby, not a re-arm.
                 pending.pop(fps, None)
                 self._queue_standby([fps])
                 continue
@@ -1142,7 +1158,11 @@ class OAMSManager(oams_ext.ManagerHooks):
         self._startup_resync_pending = False
         self.ready = True
         logging.info("OAMS: initial hardware snapshot resync complete")
-        # No print runs after a start: the followers that can rest, rest.
+        # After a start the followers are unknown. A unit that uses standby
+        # rests its loaded lane's follower if the printer is Idle
+        # (_rest_followers), and has it armed otherwise
+        # (_reestablish_followers_after_restart), as every other unit does.
+        self._warn_first_follower_standby()
         get_state = getattr(self.runtime, "get_state", None)
         if get_state is not None:
             self._queue_standby(list(get_state().lanes))
@@ -1498,6 +1518,7 @@ class OAMSManager(oams_ext.ManagerHooks):
             self._arm_followers_for_print(now)
             self._forget_faults_of_ended_print(now)
             self._print_tick(now)
+            self._arm_followers_for_activity(now)
             self._reestablish_followers_after_restart()
             self._refresh_followers(now)
             self._rest_followers(now)
@@ -1874,7 +1895,7 @@ class OAMSManager(oams_ext.ManagerHooks):
         now = self.reactor.monotonic()
         if self._update_held(now):
             return
-        holds = self._print_holds_follower(now)
+        active = self._followers_active(now)
         for fps, lane in list(get_state().lanes.items()):
             rec = pending.get(fps)
             # A print's arming of a unit that can rest its follower is sent
@@ -1886,9 +1907,9 @@ class OAMSManager(oams_ext.ManagerHooks):
                 pending.pop(fps, None)
                 gave_up.discard(fps)
                 continue
-            if not holds and self._standby_capable(lane):
-                # Outside a print it rests instead (_rest_followers); a
-                # print's arming left over from a print that ended is moot.
+            if not active and self._standby_capable(lane):
+                # While the printer is Idle it rests instead
+                # (_rest_followers); an arming left over from before is moot.
                 pending.pop(fps, None)
                 continue
             if rec is None:
@@ -1955,35 +1976,140 @@ class OAMSManager(oams_ext.ManagerHooks):
     # ------------------------------------------------- follower standby
 
     def _standby_capable(self, lane):
-        """Whether the lane's loaded unit can rest its follower in standby
-        (AMS_CAP_FOLLOWER_STANDBY) and `follower_standby: True` asks for it.
-        Every other unit keeps the follower as before."""
+        """Whether the lane's loaded unit rests its follower in standby:
+        only with `follower_standby: True`, and only on a unit whose bridge
+        reports the reworked standby (AMS_CAP_FOLLOWER_STANDBY 2, Cortex
+        Bridge firmware 43). A unit with the first standby (firmware 41 and
+        42) is never sent it. Every other unit keeps the follower armed while
+        a lane is loaded."""
         if not getattr(self, "follower_standby_enabled", False):
             return False
         units = getattr(self, "oam_by_idx", None) or {}
         unit = units.get(lane.unit[0]) if lane.unit is not None else None
-        return bool(getattr(unit, "has_follower_standby", False))
+        level = getattr(unit, "follower_standby_level", 0)
+        return type(level) is int and level >= S.FOLLOWER_STANDBY_FIXED
 
-    def _print_holds_follower(self, now):
-        """A print that is printing or paused keeps its followers armed."""
-        return self._print_stats_state(now) in ("printing", "paused")
+    def _warn_first_follower_standby(self):
+        """With `follower_standby: True`, one line per unit (once per
+        Klipper start) for a unit whose bridge has only the first follower
+        standby (Cortex Bridge firmware 41 or 42): it is never used, and the
+        follower stays armed."""
+        if not getattr(self, "follower_standby_enabled", False):
+            return
+        told = self.__dict__.setdefault("_follower_standby_warned", set())
+        for name, oam in sorted(self.oams.items()):
+            level = getattr(oam, "follower_standby_level", 0)
+            if (type(level) is int and 0 < level < S.FOLLOWER_STANDBY_FIXED
+                    and name not in told):
+                told.add(name)
+                self._runtime_warning(
+                    "OpenAMS: %s: follower standby needs Cortex Bridge"
+                    " firmware 43; the follower stays armed" % name)
+
+    def _printer_idle(self, now):
+        """Klipper's idle_timeout reads Idle: nothing ran for its timeout and
+        its idle G-code (the motors off) has run. A manager without an
+        idle_timeout object (status fixtures) is never idle."""
+        idle = getattr(self, "idle_timeout", None)
+        if idle is None:
+            return False
+        try:
+            return idle.get_status(now).get("state") == "Idle"
+        except Exception:
+            return False
+
+    def _followers_active(self, now):
+        """Whether the followers that can rest are wanted armed: whenever
+        idle_timeout is not Idle (Printing or Ready: a print, a manual move
+        or extrusion, a macro, or less than its timeout since one), and while
+        a print is printing or paused. Klipper's idle_timeout ignores a
+        pause, so a pause longer than its timeout goes Idle (its idle G-code
+        turns the motors and heaters off); the paused print keeps its
+        followers armed all the same."""
+        return (not self._printer_idle(now)
+                or self._print_stats_state(now) in ("printing", "paused"))
 
     def _queue_standby(self, fps_names):
-        """Rest these lanes' followers once they are settled outside a print
-        (Klipper started, a unit came back, the update hold ended)."""
+        """Rest these lanes' followers once they are settled while the
+        printer is Idle (Klipper started, a unit came back, the update hold
+        ended); while it is not, nothing rests."""
         self.__dict__.setdefault("_standby_wanted", set()).update(fps_names)
         gave_up = self.__dict__.setdefault("_standby_gave_up", set())
         gave_up.difference_update(fps_names)
 
+    def _arm_followers_for_activity(self, now):
+        """When the printer stops being Idle (idle_timeout goes Printing: a
+        print start, a resume, a manual move or extrusion, a macro), queue
+        the forward follower for every idle LOADED lane of a unit that uses
+        standby, whatever the lane reads. The re-arm loop sends it with the
+        bounded retry of a print's arming: G-code runs, so the lane is not
+        settled. Klipper starting while the printer is not Idle counts as
+        leaving Idle. True when something was queued."""
+        active = self._followers_active(now)
+        was = self.__dict__.get("_followers_were_active")
+        self._followers_were_active = active
+        if not active or was is True:
+            # Nothing at a first look after a start (None) while Idle; a
+            # first look at a printer that is not Idle arms at once, even
+            # while a macro still runs.
+            return False
+        get_state = getattr(getattr(self, "runtime", None), "get_state", None)
+        if get_state is None or self._update_held(now):
+            return False    # the hold's release arms them
+        pending = self.__dict__.setdefault("_follower_rearm", {})
+        gave_up = self.__dict__.setdefault("_follower_gave_up", set())
+        queued = False
+        for fps, lane in get_state().lanes.items():
+            if (lane.unit is None or not self._standby_capable(lane)
+                    or not self._print_arm_eligible(fps, lane)):
+                continue
+            gave_up.discard(fps)
+            pending[fps] = {"tries": 0, "next": 0.0, "print": True,
+                            "force": True}
+            queued = True
+        return queued
+
+    def _handle_idle_timeout_printing(self, print_time):
+        """Klipper's idle_timeout went Printing: a move or a timed command
+        was just queued. Its first move starts at least 250 ms from now
+        (Klipper's start buffer), so a printer leaving Idle has its resting
+        followers armed in the next reactor turn, not at the next monitor
+        tick. Nothing waits here: this runs inside Klipper's toolhead."""
+        if (not getattr(self, "ready", False)
+                or self.__dict__.get("_followers_were_active") is not False):
+            return
+        reactor = getattr(self, "reactor", None)
+        if reactor is not None:
+            reactor.register_callback(self._arm_followers_now)
+
+    def _arm_followers_now(self, eventtime):
+        """The fast arming after idle_timeout left Idle (see
+        _handle_idle_timeout_printing). It shares the monitor tick's guard:
+        a tick busy with a unit is let finish first."""
+        if getattr(self, "_monitor_busy", False):
+            self.reactor.register_callback(
+                self._arm_followers_now,
+                self.reactor.monotonic() + FOLLOWER_ARM_BUSY_RETRY_S)
+            return
+        self._monitor_busy = True
+        try:
+            if self._arm_followers_for_activity(self.reactor.monotonic()):
+                self._reestablish_followers_after_restart()
+        except Exception:
+            logging.exception("OAMS: could not arm the followers")
+        finally:
+            self._monitor_busy = False
+
     def _refresh_followers(self, now):
-        """While a print is printing or paused, send each following lane of
-        a unit that can rest its follower its forward follower again every
-        FOLLOWER_REFRESH_S, so the unit never rests it on its own during the
-        print (a long pause included). The update hold wins; a lane with a
-        flow or a re-arm of its own is left to them."""
+        """While the followers are wanted armed (the printer not Idle, or a
+        print printing or paused), send each following lane of a unit that
+        uses standby its forward follower again every FOLLOWER_REFRESH_S, so
+        the unit never rests it on its own then (a long print, a long manual
+        session or a long pause included). The update hold wins; a lane with
+        a flow or a re-arm of its own is left to them."""
         stamps = self.__dict__.setdefault("_follower_refreshed", {})
         get_state = getattr(getattr(self, "runtime", None), "get_state", None)
-        if (get_state is None or not self._print_holds_follower(now)
+        if (get_state is None or not self._followers_active(now)
                 or self._update_held(now)):
             stamps.clear()
             return
@@ -2017,17 +2143,18 @@ class OAMSManager(oams_ext.ManagerHooks):
                                 "force": True}
 
     def _rest_followers(self, now):
-        """Outside a print (print_stats neither printing nor paused), rest
-        the follower of a loaded lane of a unit that can: when the print
-        ends, when a load or unload flow ends with the lane loaded, when
-        Klipper starts, when the unit comes back, when the update hold ends,
-        and whenever the follower state is unknown. It waits until the lane
-        has been settled for FOLLOWER_REST_SETTLE_S (no G-code running, no
-        fault, the units reachable); an unknown follower rests as soon as the
-        lane is settled. Standby is a known stopped state, so the
-        lane stays settled. A follower started from the console outside a
-        print is left as it is. Never during a print, and the update hold
-        (which stopped every follower) wins."""
+        """While the printer is Idle (idle_timeout: nothing ran for its
+        timeout, the motors are off) and no print is printing or paused,
+        rest the follower of a loaded lane of a unit that uses standby: when
+        the printer goes Idle, when a load or unload flow ends with the lane
+        loaded while it is Idle, when Klipper starts or the unit comes back
+        or the update hold ends while it is Idle, and whenever the follower
+        state is unknown. It rests as soon as the lane is settled (no fault,
+        the units reachable). Standby is a known stopped state, so the lane
+        stays settled. A follower started from the console while Idle is
+        left as it is. Never while the printer is not Idle or a print is
+        printing or paused, and the update hold (which stopped every
+        follower) wins."""
         rest = self.__dict__.setdefault("_follower_rest", {})
         wanted = self.__dict__.setdefault("_standby_wanted", set())
         gave_up = self.__dict__.setdefault("_standby_gave_up", set())
@@ -2042,16 +2169,16 @@ class OAMSManager(oams_ext.ManagerHooks):
             if seen.get(fps, mark) != mark and lane.op == S.OP_LOADED:
                 wanted.add(fps)
             seen[fps] = mark
-        holds = self._print_holds_follower(now)
-        held = self.__dict__.get("_follower_print_held", False)
-        self._follower_print_held = holds
-        if holds:
+        active = self._followers_active(now)
+        was_active = self.__dict__.get("_follower_rest_active", False)
+        self._follower_rest_active = active
+        if active:
             rest.clear()
             wanted.clear()
             gave_up.clear()
             return
-        if held:
-            # The print ended: complete, cancelled, an error.
+        if was_active:
+            # The printer went Idle with no print printing or paused.
             wanted.update(lanes)
             gave_up.clear()
         if self._update_held(now):
@@ -2083,13 +2210,11 @@ class OAMSManager(oams_ext.ManagerHooks):
             if entry is None:
                 entry = rest[fps] = {"due": None, "tries": 0}
             if entry["due"] is None:
-                # An unknown follower (after a start or a Reset) rests at
-                # once, so the lane is settled again; one a flow or a print
-                # left armed waits until no G-code has run for a while.
-                entry["due"] = now + (0.0 if lane.following is None
-                                      else FOLLOWER_REST_SETTLE_S)
+                entry["due"] = now
             if now < entry["due"]:
                 continue
+            if self._followers_active(self.reactor.monotonic()):
+                break       # the printer left Idle meanwhile: it arms
             entry["tries"] += 1
             try:
                 self.runtime.dispatch(S.Follow(fps, S.FOLLOWER_STANDBY,
@@ -2113,8 +2238,8 @@ class OAMSManager(oams_ext.ManagerHooks):
             if entry["tries"] > len(FOLLOWER_REST_RETRY_S):
                 logging.warning("OAMS: lane %s: the follower standby was not"
                                 " confirmed (%s); the follower is stopped"
-                                " instead until the next print, restart or"
-                                " reconnect", fps, why)
+                                " instead until the printer is used again,"
+                                " or a restart or reconnect", fps, why)
                 rest.pop(fps, None)
                 wanted.discard(fps)
                 gave_up.add(fps)
@@ -4953,11 +5078,11 @@ class OAMSManager(oams_ext.ManagerHooks):
         pending = self.__dict__.setdefault("_follower_rearm", {})
         gave_up = self.__dict__.setdefault("_follower_gave_up", set())
         reactor = getattr(self, "reactor", None)
-        holds = self._print_holds_follower(
+        active = self._followers_active(
             reactor.monotonic() if reactor is not None else 0.0)
         for fps, lane in get_state().lanes.items():
             if (lane.op == S.OP_LOADED and lane.unit is not None
-                    and not holds and self._standby_capable(lane)):
+                    and not active and self._standby_capable(lane)):
                 self._queue_standby([fps])      # it rests instead
                 continue
             if (lane.op == S.OP_LOADED and lane.unit is not None
