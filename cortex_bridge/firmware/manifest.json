@@ -2,6 +2,13 @@
  "schema": 1,
  "packages": [
   {
+   "version": 48,
+   "file": "bridge-48.oac2",
+   "sha256": "53d8f48f781478c3ca9b12aba85ea425696e3fc5e0252aee1178c3afa17a1c6a",
+   "released": "2026-11-29",
+   "notes": "The bridge now joins USB only once its start-up checks are done, about a second after power-on. Before, a computer that re-detected the bridge right away, for example after an update was started but not finished, could get a refused first request and had to retry."
+  },
+  {
    "version": 43,
    "file": "bridge-43.oac2",
    "sha256": "4c0977098e493c240a5286ba0ccbff344b0315f6e883f313b099f3fe345a0bf2",
