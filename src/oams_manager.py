@@ -12,9 +12,11 @@
 
 import contextlib
 import inspect
+import json
 import logging
 import os
 import sys
+import threading
 
 # install.sh links each module into klippy/extras when it runs, and an update
 # is only a git pull: a module a later release added has no link of its own, so
@@ -36,6 +38,16 @@ try:
     from . import cyberbrick        # the CyberBrick kit, where it ships
 except ImportError:                 # pragma: no cover
     cyberbrick = None
+# The AMS numbering reset asks the Cortex Bridge relay; its definitions
+# (cortex_bridge/ams_reset.py) live at the root of this checkout and need
+# nothing but the standard library.
+_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.append(_ROOT)
+try:
+    from cortex_bridge import ams_reset as ams_reset_protocol
+except Exception:                   # pragma: no cover
+    ams_reset_protocol = None
 
 # A managed follower may acknowledge command admission before its service has
 # physically applied the direction. Keep toolhead motion behind a finite gate.
@@ -58,6 +70,13 @@ UPDATE_HOLD_MAX_S = 600.0
 # outside a print. A refused standby is tried again after these delays.
 FOLLOWER_REFRESH_S = 600.0
 FOLLOWER_REST_SETTLE_S = 30.0
+# OAMSM_RESET_AMS_IDS waits this long for the relay to say whether the bridge
+# took the reset; what follows is reported as it comes.
+AMS_RESET_ANSWER_WAIT_S = 10.0
+# How often the relay's status file is read for printer.oams_manager.ams_reset:
+# whether the bridge can reset, and, during a reset, which AMS are back.
+AMS_RESET_POLL_S = 10.0
+AMS_RESET_FAST_POLL_S = 1.0
 FOLLOWER_REST_RETRY_S = (30.0, 120.0)
 STOPPED_TEXT = S.STOPPED_TEXT
 
@@ -1076,6 +1095,7 @@ class OAMSManager(oams_ext.ManagerHooks):
         except Exception:
             logging.exception("OpenAMS: could not adjust the LCD menu")
         self.start_monitor()
+        self._start_ams_reset_watch()
 
     def _retire_stock_menu_entries(self):
         """Take the stock LCD menu entries that move the extruder by a raw
@@ -2581,6 +2601,7 @@ class OAMSManager(oams_ext.ManagerHooks):
         status["commands"] = self._ui_commands()
         status["units"] = self._ui_units()
         status["groups"] = self._ui_groups()
+        status["ams_reset"] = self._ams_reset_status()
         return status
 
     def _fps_status_value(self, fps):
@@ -2813,6 +2834,8 @@ class OAMSManager(oams_ext.ManagerHooks):
             ("OAMSM_FOLLOWER", self.cmd_FOLLOWER, self.cmd_FOLLOWER_help),
             ("OAMSM_UPDATE_HOLD", self.cmd_UPDATE_HOLD,
              self.cmd_UPDATE_HOLD_help),
+            ("OAMSM_RESET_AMS_IDS", self.cmd_RESET_AMS_IDS,
+             self.cmd_RESET_AMS_IDS_help),
             ("OAMSM_CURRENT_LOADED_GROUP", self.cmd_CURRENT_LOADED_GROUP,
              self.cmd_CURRENT_LOADED_GROUP_help),
             ("OAMSM_CLEAR_ERRORS", self.cmd_CLEAR_ERRORS,
@@ -4534,6 +4557,278 @@ class OAMSManager(oams_ext.ManagerHooks):
         gcmd.respond_info("OpenAMS: followers held off for a bridge update%s"
                           % (" (loaded: %s)" % ", ".join(lanes)
                              if lanes else ""))
+
+    cmd_RESET_AMS_IDS_help = ("Reset the numbering of every AMS behind the "
+                              "Cortex Bridge at once (they share one cable; "
+                              "firmware 42 and later): CONFIRM=1")
+
+    def cmd_RESET_AMS_IDS(self, gcmd):
+        """Reset the AMS numbering, as the stock printer's Reset ID does:
+        every AMS goes offline at once (they share one daisy-chained cable),
+        the user switches each one off and on again, and they come back
+        numbered anew (docs/guide/ams-numbering.md). Without CONFIRM=1 it
+        only says what happens. Refused during a print, with filament on any
+        lane, during the update hold or while a dryer runs; the bridge has
+        the last word. Klipper loses every AMS until they are back, and
+        needs FIRMWARE_RESTART then. printer.oams_manager.ams_reset follows
+        it for a UI."""
+        if ams_reset_protocol is None:
+            raise gcmd.error("OpenAMS: this OpenAMS has no Cortex Bridge "
+                             "support")
+        if not gcmd.get_int("CONFIRM", 0, minval=0, maxval=1):
+            gcmd.respond_info("%s\nRun OAMSM_RESET_AMS_IDS CONFIRM=1 to "
+                              "reset it." % ams_reset_protocol.USER_TEXT)
+            return
+        now = self.reactor.monotonic()
+        refusal = self._ams_reset_refusal(now)
+        if refusal:
+            if not self.__dict__.get("_ams_reset_running"):
+                self._ams_reset_set("refused", reason=refusal)
+            raise gcmd.error("OpenAMS: AMS numbering not reset: %s" % refusal)
+        # The AMS to wait for after the power cycle: those online now.
+        self._ams_reset_poll()
+        online = list((self.__dict__.get("_ams_reset_relay") or {})
+                      .get("online", ()))
+        self._ams_reset_set("running", message=ams_reset_protocol.USER_TEXT,
+                            expected=online)
+        waiter = self._ams_reset_waiter = []
+        self._ams_reset_running = True
+        self._start_ams_reset_worker()
+        reactor = self.reactor
+        deadline = reactor.monotonic() + AMS_RESET_ANSWER_WAIT_S
+        try:
+            while not waiter and reactor.monotonic() < deadline:
+                reactor.pause(reactor.monotonic() + 0.1)
+        finally:
+            self._ams_reset_waiter = None
+        lines = [line for line in waiter if line.get("status") != "end"]
+        ended = len(lines) != len(waiter)
+        if not lines:
+            reason = "the Cortex Bridge relay did not answer"
+            self._ams_reset_set("refused", reason=reason)
+            raise gcmd.error("OpenAMS: AMS numbering not reset: %s" % reason)
+        first = lines[0]
+        if first.get("status") != "started" and not first.get("ok"):
+            self._ams_reset_apply(first)
+            raise gcmd.error("OpenAMS: AMS numbering not reset: %s"
+                             % first.get("message", "no answer"))
+        later = lines
+        if first.get("status") == "started":
+            self._ams_reset_apply(first)
+            gcmd.respond_info("OpenAMS: %s" % ams_reset_protocol.USER_TEXT)
+            later = lines[1:]
+        for line in later:
+            self._ams_reset_apply(line)
+            self._ams_reset_report(line)
+        if ended:
+            self._ams_reset_ended()
+
+    def _ams_reset_refusal(self, now):
+        """Why OAMSM_RESET_AMS_IDS must not start now, or None."""
+        if self.__dict__.get("_ams_reset_running"):
+            return "a reset is already running"
+        state = self._print_stats_state(now)
+        if state in ("printing", "paused"):
+            return "a print is %s" % state
+        if self._update_held(now):
+            return ("the followers are held for a Cortex Bridge update "
+                    "(OAMSM_UPDATE_HOLD)")
+        for fps, lane in sorted(self.runtime.get_state().lanes.items()):
+            if lane.op != S.OP_UNLOADED:
+                return ("lane %s is %s; unload it first"
+                        % (fps, lane.op.lower()))
+        for name, unit in sorted(getattr(self, "oams", {}).items()):
+            running = getattr(unit, "_dryer_cycle_running", None)
+            if callable(running) and running():
+                return "%s is drying; stop the dryer first" % name
+        return None
+
+    def _start_ams_reset_worker(self):
+        """Ask the relay on a thread of its own (the control socket blocks);
+        each reply line comes back on the reactor."""
+        reactor = self.reactor
+        run_dir = self._ams_reset_run_dir()
+
+        def deliver(line):
+            reactor.register_async_callback(
+                lambda eventtime, line=line: self._ams_reset_deliver(line))
+
+        def run():
+            try:
+                ams_reset_protocol.ask_relay(
+                    run_dir, on_line=deliver,
+                    timeout=AMS_RESET_ANSWER_WAIT_S + 80.0)
+            except (OSError, ValueError) as exc:
+                deliver({"ok": False, "status": "refused",
+                         "error": "relay-unreachable",
+                         "message": "no Cortex Bridge relay answers (%s)"
+                         % exc})
+            except Exception:
+                logging.exception("OpenAMS: the AMS numbering reset failed")
+            finally:
+                deliver({"ok": True, "status": "end"})
+
+        threading.Thread(target=run, name="openams-ams-reset",
+                         daemon=True).start()
+
+    def _ams_reset_deliver(self, line):
+        """On the reactor: one line from the relay about the reset, or its
+        end (the worker is done)."""
+        end = line.get("status") == "end"
+        if end:
+            self._ams_reset_running = False
+        waiter = self.__dict__.get("_ams_reset_waiter")
+        if waiter is not None:
+            waiter.append(line)      # the command takes them in order
+            return
+        if end:
+            self._ams_reset_ended()
+            return
+        self._ams_reset_apply(line)
+        self._ams_reset_report(line)
+
+    def _ams_reset_ended(self):
+        rec = self.__dict__.get("_ams_reset") or {}
+        if rec.get("state") == "running":
+            # The relay went away after the bridge took the reset.
+            self._ams_reset_set("failed", reason="the Cortex Bridge relay "
+                                "stopped answering")
+
+    def _ams_reset_report(self, line):
+        """A reply that came after the command returned, through RESPOND."""
+        message = line.get("message") or line.get("status") or "no answer"
+        self._ams_reset_respond(message, ok=bool(line.get("ok")))
+
+    def _ams_reset_respond(self, message, ok=True):
+        gcode = self.printer.lookup_object("gcode")
+        if ok:
+            logging.info("OpenAMS: AMS numbering reset: %s", message)
+            gcode.respond_info("OpenAMS: %s" % message)
+            return
+        logging.warning("OpenAMS: AMS numbering reset: %s", message)
+        respond = getattr(gcode, "respond_raw", None)
+        if callable(respond):
+            respond("!! OpenAMS: AMS numbering reset: %s" % message)
+        else:
+            gcode.respond_info("OpenAMS: AMS numbering reset: %s" % message)
+
+    # The reset's state, for printer.oams_manager.ams_reset (a UI follows the
+    # reset there): idle, running (the bridge was asked or took it),
+    # power_cycle (every AMS is forgotten: switch each off and on), done
+    # (every AMS that was online is back: FIRMWARE_RESTART next), refused (it
+    # never started; reason says why) or failed (it started, then the bridge
+    # or the relay stopped answering).
+    AMS_RESET_STATES = ("idle", "running", "power_cycle", "done", "refused",
+                        "failed")
+
+    def _ams_reset_set(self, state, reason=None, message=None,
+                       expected=None):
+        rec = self.__dict__.setdefault("_ams_reset", {
+            "state": "idle", "reason": None, "message": None, "expected": [],
+            "gone": set(), "back": [], "missing": []})
+        rec.update(state=state, reason=reason, message=message)
+        if expected is not None:
+            rec.update(expected=sorted(expected), gone=set(), back=[],
+                       missing=[])
+        if state == "power_cycle":
+            rec.update(gone=set(), back=[], missing=list(rec["expected"]))
+        return rec
+
+    def _ams_reset_apply(self, line):
+        """A relay line's effect on the reset's state."""
+        status = line.get("status")
+        rec = self.__dict__.get("_ams_reset") or {}
+        if status == "started":
+            self._ams_reset_set("running",
+                                message=ams_reset_protocol.USER_TEXT)
+        elif status == "power-cycle":
+            self._ams_reset_set("power_cycle",
+                                message=ams_reset_protocol.POWER_CYCLE_TEXT)
+        elif not line.get("ok"):
+            started = rec.get("state") in ("running", "power_cycle") and \
+                line.get("status") not in ("refused", "busy", "no-master",
+                                           "lane-loaded", "unknown")
+            self._ams_reset_set("failed" if started else "refused",
+                                reason=line.get("message") or status)
+
+    def _ams_reset_run_dir(self):
+        return getattr(self, "ams_reset_run_dir", ams_reset_protocol.RUN_DIR)
+
+    def _start_ams_reset_watch(self):
+        """Read the relay's status file now and then: whether its bridge can
+        reset the numbering, and, after a reset, which AMS are back."""
+        if ams_reset_protocol is None or \
+                self.__dict__.get("_ams_reset_timer") is not None:
+            return
+        self._ams_reset_timer = self.reactor.register_timer(
+            self._ams_reset_tick, self.reactor.NOW)
+
+    def _ams_reset_tick(self, eventtime):
+        try:
+            self._ams_reset_poll()
+        except Exception:
+            logging.exception("OpenAMS: reading the bridge relay's status "
+                              "failed")
+        state = (self.__dict__.get("_ams_reset") or {}).get("state")
+        return eventtime + (AMS_RESET_FAST_POLL_S
+                            if state in ("running", "power_cycle")
+                            else AMS_RESET_POLL_S)
+
+    def _ams_reset_poll(self):
+        """The relay's status file (tmpfs, a few hundred bytes): its
+        bridge's support and the AMS online now; during a power cycle, which
+        are back."""
+        status = None
+        try:
+            with open(os.path.join(self._ams_reset_run_dir(),
+                                   "status.json")) as handle:
+                status = json.load(handle)
+        except (OSError, ValueError):
+            pass
+        if not isinstance(status, dict):
+            status = None
+        online = sorted(str(unit.get("uid")) for unit in
+                        (status or {}).get("units") or []
+                        if isinstance(unit, dict) and unit.get("online"))
+        self._ams_reset_relay = {
+            "available": bool(ams_reset_protocol is not None
+                              and ams_reset_protocol.supported(status)),
+            "online": online}
+        rec = self.__dict__.get("_ams_reset")
+        if rec is not None and rec["state"] == "power_cycle":
+            self._ams_reset_track(online)
+
+    def _ams_reset_track(self, online):
+        """After the power-cycle report: an AMS counts as back once it was
+        seen offline and is online again."""
+        rec = self._ams_reset
+        online = set(online)
+        expected = rec["expected"]
+        rec["gone"].update(uid for uid in expected if uid not in online)
+        back = sorted(uid for uid in expected
+                      if uid in online and uid in rec["gone"])
+        for uid in back:
+            if uid not in rec["back"]:
+                self._ams_reset_respond("AMS %s is back (%d of %d)"
+                                        % (uid, len(back), len(expected)))
+        rec["back"] = back
+        rec["missing"] = sorted(set(expected) - set(back))
+        if expected and not rec["missing"]:
+            message = ("Every AMS is back: run FIRMWARE_RESTART to connect "
+                       "Klipper to them.")
+            self._ams_reset_set("done", message=message)
+            self._ams_reset_respond(message)
+
+    def _ams_reset_status(self):
+        """printer.oams_manager.ams_reset."""
+        rec = self.__dict__.get("_ams_reset") or {}
+        relay = self.__dict__.get("_ams_reset_relay") or {}
+        return {"state": rec.get("state", "idle"),
+                "reason": rec.get("reason"),
+                "message": rec.get("message"),
+                "units_back": list(rec.get("back", ())),
+                "units_missing": list(rec.get("missing", ())),
+                "available": bool(relay.get("available"))}
 
     def _print_stats_state(self, now):
         try:

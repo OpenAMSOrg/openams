@@ -2,6 +2,13 @@
  "schema": 1,
  "packages": [
   {
+   "version": 42,
+   "file": "bridge-42.oac2",
+   "sha256": "24e25a1f4c711464796478f3b872fdfe48df324f1bf64f971571fdec7682e917",
+   "released": "2026-11-28",
+   "notes": "OpenAMS can reset the AMS numbering, like the printer's own Reset ID: cortex-bridge.py ams-reset-ids, OAMSM_RESET_AMS_IDS CONFIRM=1, or OpenAMS > Settings > Reset AMS IDs on the printer's screen. It resets every AMS at once, because they share one daisy-chained cable: each AMS goes offline until you switch it off and on again, and the AMS you switch on one at a time are numbered in that order. Your OpenAMS settings stay as they are."
+  },
+  {
    "version": 41,
    "file": "bridge-41.oac2",
    "sha256": "5a6f0cdd1ec34d57960454c2c8becc6064b0bfff04467fb16217a3df4f99097d",

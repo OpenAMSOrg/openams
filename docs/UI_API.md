@@ -314,6 +314,25 @@ record of the load in place until the command returns. The Klippy-side
 `openams/cancel_load` webhook can interrupt a load, but Moonraker does not
 proxy it to clients.
 
+### Reset the AMS numbering
+
+```gcode
+OAMSM_RESET_AMS_IDS CONFIRM=1
+```
+
+On a printer with a Cortex Bridge (firmware 42 or later), this resets the
+numbering of every AMS at once, as a Bambu printer's Reset ID: they share one
+daisy-chained cable, so no AMS is reset alone. Offer it where
+`oams_manager.ams_reset.available` is true and no print is printing or
+paused, and ask first. Without `CONFIRM=1` the command only answers with the
+text to show. A refusal is a command error with the reason. Then follow
+`oams_manager.ams_reset` (C2 §4.11): `state` goes `running`, `power_cycle`
+(every AMS is offline: the user switches each one off and on again, one at a
+time), then `done` once every AMS that was online is back; `units_back` and
+`units_missing` list the AMS by id meanwhile, and `message` carries the text
+for each step. `refused` and `failed` carry a `reason`. Klipper loses every
+AMS during the reset; at `done`, run `FIRMWARE_RESTART`.
+
 ## Cortex Bridge firmware
 
 On a printer with a Cortex Bridge, the `openams_bridge` Moonraker component

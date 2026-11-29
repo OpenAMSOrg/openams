@@ -111,6 +111,34 @@
       "items": {
         "$ref": "#/$defs/api_group"
       }
+    },
+    "ams_reset": {
+      "type": "object",
+      "description": "NEW-v2 (additive). The AMS numbering reset behind a Cortex Bridge (OAMSM_RESET_AMS_IDS CONFIRM=1, C2 section 4.11); every AMS is reset at once (one daisy-chained cable).",
+      "additionalProperties": false,
+      "required": ["state", "reason", "message", "units_back", "units_missing", "available"],
+      "properties": {
+        "state": {
+          "enum": ["idle", "running", "power_cycle", "done", "refused", "failed"]
+        },
+        "reason": {
+          "type": ["string", "null"]
+        },
+        "message": {
+          "type": ["string", "null"]
+        },
+        "units_back": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[0-9a-f]{12}$"}
+        },
+        "units_missing": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[0-9a-f]{12}$"}
+        },
+        "available": {
+          "type": "boolean"
+        }
+      }
     }
   },
   "$defs": {

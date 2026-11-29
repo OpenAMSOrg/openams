@@ -329,6 +329,22 @@ print.
 values, per-unit connection/protocol/sensor state, group membership, lane
 state, and a `PASS`/`WARN -> ...` summary. Moves nothing. Idempotent.
 
+### `OAMSM_RESET_AMS_IDS [CONFIRM=1]`
+`cmd_RESET_AMS_IDS`. Resets the numbering of every AMS behind a Cortex
+Bridge (firmware 42 or later), as the stock printer's Reset ID: all of them
+at once, since they share one daisy-chained cable. Without `CONFIRM=1` it
+answers with what happens and changes nothing. With it, it is refused (a
+command error, `"OpenAMS: AMS numbering not reset: <reason>"`) during a print
+or a pause, with any lane not `UNLOADED`, during `OAMSM_UPDATE_HOLD`, while a
+dryer runs or cools down, while a reset already runs, and when the bridge
+relay refuses or does not answer within 10 s (no relay, firmware before 42,
+the bridge busy, not in control of the AMS line, filament partly fed).
+Otherwise it answers with the user text once the bridge has started; the
+rest comes through RESPOND: the power-cycle step, each AMS as it comes back
+(`"OpenAMS: AMS <id> is back (<n> of <m>)"`), and `"Every AMS is back: run
+FIRMWARE_RESTART ..."`. Klipper loses every AMS meanwhile.
+`printer.oams_manager.ams_reset` follows it (C2). Not idempotent.
+
 ### `OAMSM_CREATE_GROUP GROUP=<name>`
 `cmd_CREATE_GROUP`, `oams_manager.py:930-938`. Creates an empty group;
 validated by `oams_topology.with_group` (`oams_topology.py:229-235`,

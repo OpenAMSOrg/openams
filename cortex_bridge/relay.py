@@ -51,6 +51,7 @@ from cortex_bridge import ams_update  # noqa: E402
 from cortex_bridge import bridge_info, bridge_snapshot  # noqa: E402
 from cortex_bridge import code_version  # noqa: E402
 from cortex_bridge import kit as kit_protocol  # noqa: E402
+from cortex_bridge import ams_reset  # noqa: E402
 from cortex_bridge import update_messages  # noqa: E402
 from cortex_bridge.support_log import GatewaySupportLog  # noqa: E402
 
@@ -81,6 +82,10 @@ READY_WAIT = 60.0
 SUMMARY_INTERVAL = 60.0
 # How long the relay waits for the bridge to answer a kit request.
 KIT_ANSWER_WAIT = 2.0
+# How long the relay waits for the bridge to take or refuse an AMS numbering
+# reset, and then for it to say every AMS was forgotten.
+AMS_RESET_ANSWER_WAIT = 3.0
+AMS_RESET_DONE_WAIT = 60.0
 STATUS_INTERVAL = 1.0
 RETRY_INTERVAL = 1.0
 MAX_PACKAGE_SIZE = 1024 * 1024
@@ -445,6 +450,12 @@ class Relay:
         self.kit_outbox = []
         self.kit_waiters = []
         self.kit_state = None
+        # The AMS numbering reset (cortex_bridge.ams_reset, bridge 42 and
+        # later): whether its request is still to be sent, and the control
+        # connections waiting, each [connection, phase, deadline] with phase
+        # "answer" (taken or refused) or "done" (every AMS forgotten).
+        self.reset_pending = False
+        self.reset_waiters = []
 
     # -- lifecycle --------------------------------------------------------
 
@@ -571,6 +582,8 @@ class Relay:
             self.start_ams_listen(connection, request, running=running)
         elif method == kit_protocol.METHOD:
             self.request_kit(connection, request, running=running)
+        elif method == ams_reset.METHOD:
+            self.request_ams_reset(connection, running=running)
         else:
             send_line(connection, {"event": "result", "ok": False,
                                    "error": "unknown-method",
@@ -677,6 +690,97 @@ class Relay:
         for connection, _event, _deadline in waiters:
             self._answer(connection, {
                 "event": "kit", "ok": False, "error": "not-connected",
+                "message": "the bridge session ended before it answered"})
+
+    # -- the AMS numbering reset (bridge 42 and later) -----------------------
+
+    def ams_reset_supported(self) -> bool:
+        firmware = self.status.state.get("firmware") or {}
+        version = firmware.get("version") \
+            if firmware.get("state") == "known" else None
+        return (self.bridge or {}).get("image") == "production" and \
+            isinstance(version, int) and version >= ams_reset.MIN_FIRMWARE
+
+    def request_ams_reset(self, connection, *, running: bool) -> None:
+        """Answer {"method": "ams_reset_ids"}: one line when the bridge
+        takes the reset ("started") or refuses it, and, once it has forgotten
+        every AMS, a last line ("power-cycle"). A bridge before 42 is never
+        sent the request."""
+        def refuse(error, message):
+            self._answer(connection, {"event": ams_reset.EVENT, "ok": False,
+                                      "status": "refused", "error": error,
+                                      "message": message})
+        if not running or self.core is None:
+            return refuse("not-connected", "no bridge session is running")
+        if not self.ams_reset_supported():
+            firmware = self.status.state.get("firmware") or {}
+            return refuse("unsupported-firmware",
+                          "bridge firmware %s cannot reset the AMS "
+                          "numbering; version %d or later can (run "
+                          "`cortex-bridge.py update`)"
+                          % (firmware.get("version", "unknown"),
+                             ams_reset.MIN_FIRMWARE))
+        if self.ams is not None:
+            return refuse("busy", "an AMS is being updated")
+        if self.reset_pending or self.reset_waiters:
+            return refuse("busy", "an AMS numbering reset is already running")
+        self.reset_pending = True
+        self.reset_waiters.append(
+            [connection, "answer", time.monotonic() + AMS_RESET_ANSWER_WAIT])
+
+    def drive_ams_reset(self, daemon, now: float) -> None:
+        if self.reset_pending:
+            self.reset_pending = False
+            if self.ams_reset_supported():
+                daemon.send_request(ams_reset.request())
+                self.log.record("ams_reset", result="asked")
+        late = [w for w in self.reset_waiters if w[2] <= now]
+        if not late:
+            return
+        self.reset_waiters = [w for w in self.reset_waiters if w[2] > now]
+        for connection, phase, _deadline in late:
+            if phase == "answer":
+                self._answer(connection, {
+                    "event": ams_reset.EVENT, "ok": False,
+                    "status": "refused", "error": "no-answer",
+                    "message": "the bridge did not answer the reset request"})
+            else:
+                self._answer(connection, {
+                    "event": ams_reset.EVENT, "ok": False,
+                    "status": "no-confirmation", "error": "no-confirmation",
+                    "message": "the bridge started the reset but did not say "
+                    "it finished; run `cortex-bridge.py status`"})
+
+    def accept_ams_reset(self, payload: bytes) -> None:
+        """An AmsResetReport: the status file's "ams_reset" entry, a log
+        line, and the line for whoever waits for it."""
+        report = ams_reset.decode(payload)
+        state = report["status"]
+        self.status.set(ams_reset={"state": state, "at": _now_iso()})
+        self.log.record("ams_reset", result=state)
+        line = {"event": ams_reset.EVENT, "ok": report["ok"],
+                "status": state, "message": report["message"]}
+        if not report["ok"]:
+            line["error"] = state
+        waiting, self.reset_waiters = self.reset_waiters, []
+        for waiter in waiting:
+            connection, phase, _deadline = waiter
+            if state == "started":
+                if phase == "answer":
+                    send_line(connection, line)
+                    waiter[1] = "done"
+                    waiter[2] = time.monotonic() + AMS_RESET_DONE_WAIT
+                self.reset_waiters.append(waiter)
+            else:
+                self._answer(connection, line)
+
+    def end_ams_reset(self) -> None:
+        self.reset_pending = False
+        waiters, self.reset_waiters = self.reset_waiters, []
+        for connection, _phase, _deadline in waiters:
+            self._answer(connection, {
+                "event": ams_reset.EVENT, "ok": False, "status": "refused",
+                "error": "not-connected",
                 "message": "the bridge session ended before it answered"})
 
     # -- the support snapshot ----------------------------------------------
@@ -1076,6 +1180,7 @@ class Relay:
             self.core.attest_handler = self.accept_attest
             self.core.support_handler = self.accept_snapshot
             self.core.kit_handler = self.accept_kit
+            self.core.ams_reset_handler = self.accept_ams_reset
         reported = query.firmware if query is not None else None
         summary_at = time.monotonic() + SUMMARY_INTERVAL
         status_at = 0.0
@@ -1114,6 +1219,7 @@ class Relay:
                 self.drive_busy(daemon, now)
                 self.drive_ams_update(daemon, now)
                 self.drive_kit(daemon, now)
+                self.drive_ams_reset(daemon, now)
                 self.serve_control(running=True)
         finally:
             self.end_ams_update(reason="the bridge session ended during the "
@@ -1125,6 +1231,8 @@ class Relay:
             self.core.support_handler = None
             self.core.kit_handler = None
             self.end_kit()
+            self.core.ams_reset_handler = None
+            self.end_ams_reset()
             if self.snapshot_query is not None:
                 self.finish_snapshot(bridge_snapshot.failure(
                     "not-connected", "the bridge session ended before it "

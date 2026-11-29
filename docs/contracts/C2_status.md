@@ -113,6 +113,7 @@ resends the whole top-level field.
 | `commands` | object `{load?, unload?, cancel?, reset?, retry?, abandon?}` → G-code word (`abandon`: `OAMSM_ABANDON`, 2026-11-12) | no | UI-API-v1 | host (registered commands) | P0.3b | `legacy:src/oams_manager.py:171-179`: a key appears only while its command is registered |
 | `units` | array, §4.10 | no | UI-API-v1 | FW + HC | P0.3b | `legacy:src/oams_manager.py:130-146` |
 | `groups` | array, §4.10 | no | UI-API-v1 | HC | P0.3b | `legacy:src/oams_manager.py:148-157` |
+| `ams_reset` | object, §4.11 | no | NEW-v2 (additive) | HR + the bridge relay's status file | — | `src/oams_manager.py` `_ams_reset_status`: the AMS numbering reset (`OAMSM_RESET_AMS_IDS`) |
 
 ### 4.2a `lanes[]` — UI-API-v1 array (RESOLVED, the `lanes` key)
 
@@ -713,6 +714,25 @@ re-read `units[]` whenever `topology` changes.
 In the merged line, `lane` and `connected` should carry each unit's real lane
 and connection (`topology.oams.<u>.lane`, `devices.<u>.connected`). The examples
 do so. The final values for a follower's `kind` and `topology` are P0.3b's call.
+
+### 4.11 `ams_reset` — NEW-v2 (additive)
+
+The AMS numbering reset behind a Cortex Bridge (`OAMSM_RESET_AMS_IDS
+CONFIRM=1`, C3; firmware 42 or later). It resets every AMS at once: they
+share one daisy-chained cable. A UI offers the reset where `available` is
+true and no print is printing or paused, and follows it here. The object
+starts at `idle` with every Klipper start (a `FIRMWARE_RESTART` included);
+a reset run from a shell (`cortex-bridge.py ams-reset-ids`) does not show
+here.
+
+| Key | Type | Null | Meaning |
+|---|---|---|---|
+| `state` | enum `idle`, `running`, `power_cycle`, `done`, `refused`, `failed` | no | `running`: asked, or the bridge has started; `power_cycle`: every AMS is forgotten, switch each one off and on again; `done`: every AMS that was online when it started is back, `FIRMWARE_RESTART` next; `refused`: it never started (`reason`); `failed`: it started, then the bridge or its relay stopped answering (`reason`) |
+| `reason` | string | yes | why it was refused or failed; `null` otherwise |
+| `message` | string | yes | the text for the user in this state (the reset's text while `running`, the power-cycle step, the `done` step); `null` when idle, refused or failed |
+| `units_back` | array of AMS ids (12 hex digits, the `/dev/oams/<id>` name) | no | during `power_cycle` and at `done`: the AMS that went offline and are back online; `[]` otherwise |
+| `units_missing` | array of AMS ids | no | during `power_cycle`: the AMS that were online when it started and are not back yet; `[]` otherwise |
+| `available` | bool | no | the bridge relay runs here and its bridge can reset (a production bridge on firmware 42 or later); read from the relay's status file every 10 s (every second during a reset) |
 
 ## 5. Semantics
 

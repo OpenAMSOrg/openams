@@ -109,6 +109,7 @@ RESUME finishes the toolchange.
 | **Follower** › Follower on | `OAMSM_FOLLOWER ENABLE=1 DIRECTION=1 FPS=<lane>` | not printing |
 | **Follower** › Follower off | `OAMSM_FOLLOWER ENABLE=0 DIRECTION=0`, every lane | not printing |
 | **Settings** › Autoreload, Tag insert, Tag start, New spools, Apply PA, Sync trays | One click: `OAMSM_SET_OPTION NAME=<setting> VALUE=<the other one>` for `auto_reload_on_runout`, `read_tag_on_insertion`, `read_tags_at_startup`, `auto_create_spoolman_spools`, `apply_pa_on_load` and `sync_unit_tray_info` | always |
+| **Settings** › Reset AMS IDs › Yes, reset all | `OAMSM_RESET_AMS_IDS CONFIRM=1`: reset the numbering of every AMS behind a Cortex Bridge at once (they share one daisy-chained cable), then switch each one off and on again ([Reset the AMS numbering](ams-numbering.md)) | Cortex Bridge firmware 42 or later, no print running or paused, no reset already running |
 | **Status** › Self-test | `OAMSM_SELFTEST`; the answer is in the console | always |
 | **Status** › Loaded tools | `OAMSM_CURRENT_LOADED_GROUP`; the answer is in the console | always |
 
@@ -313,7 +314,8 @@ type: disabled
 ```
 
 That works for the lists (`__load`, `__unload`, `__tags`, `__calibrate`,
-`__dryer`, `__follower`, `__settings`, `__status`), for the main-menu Stop
+`__dryer`, `__follower`, `__settings`, `__settings __ams_ids`, `__status`),
+for the main-menu Stop
 (`[menu __main __oams_stop]`) and for the whole OpenAMS entry
 (`[menu __main __openams]`). A single picker cannot be disabled this way:
 Klipper merges your section with the shipped one, and a disabled entry does

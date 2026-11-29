@@ -70,6 +70,10 @@ AMS_UPDATE_REPORT_MAX_PAYLOAD = 78
 # cortex_bridge.kit).
 KIT_REQUEST_PAYLOAD_SIZE = 2
 KIT_REPORT_PAYLOAD_SIZE = 6
+# The AMS numbering reset (production firmware 42 and later,
+# cortex_bridge.ams_reset).
+AMS_RESET_REQUEST_PAYLOAD_SIZE = 1
+AMS_RESET_REPORT_PAYLOAD_SIZE = 2
 MAX_PAYLOAD = max(ROSTER_PAYLOAD_SIZE, NODE_DATA_PAYLOAD_SIZE,
                   IDENTITY_REPORT_MAX_PAYLOAD, SUPPORT_REPORT_MAX_PAYLOAD)
 MAX_MESSAGE = HEADER_SIZE + MAX_PAYLOAD
@@ -111,15 +115,18 @@ class MessageType(IntEnum):
     AMS_UPDATE_REPORT = 11
     KIT_REQUEST = 12
     KIT_REPORT = 13
+    AMS_RESET_REQUEST = 14
+    AMS_RESET_REPORT = 15
 
 
 HOST_MESSAGES = (MessageType.HOST_DATA, MessageType.IDENTITY_REQUEST,
                  MessageType.ATTEST_REQUEST, MessageType.SUPPORT_REQUEST,
-                 MessageType.AMS_UPDATE_REQUEST, MessageType.KIT_REQUEST)
+                 MessageType.AMS_UPDATE_REQUEST, MessageType.KIT_REQUEST,
+                 MessageType.AMS_RESET_REQUEST)
 BRIDGE_MESSAGES = (MessageType.ROSTER, MessageType.NODE_DATA,
                    MessageType.IDENTITY_REPORT, MessageType.ATTEST_RESPONSE,
                    MessageType.SUPPORT_REPORT, MessageType.AMS_UPDATE_REPORT,
-                   MessageType.KIT_REPORT)
+                   MessageType.KIT_REPORT, MessageType.AMS_RESET_REPORT)
 
 
 class Direction(IntEnum):
@@ -235,6 +242,12 @@ def _validate_message(message: Message, direction: Direction) -> None:
     elif message.kind == MessageType.KIT_REPORT:
         if len(payload) != KIT_REPORT_PAYLOAD_SIZE:
             raise ProtocolError("invalid kit report")
+    elif message.kind == MessageType.AMS_RESET_REQUEST:
+        if len(payload) != AMS_RESET_REQUEST_PAYLOAD_SIZE:
+            raise ProtocolError("invalid AMS reset request")
+    elif message.kind == MessageType.AMS_RESET_REPORT:
+        if len(payload) != AMS_RESET_REPORT_PAYLOAD_SIZE:
+            raise ProtocolError("invalid AMS reset report")
     elif message.kind == MessageType.HOST_DATA:
         if len(payload) <= UID_SIZE or not _valid_uid(payload[:UID_SIZE]):
             raise ProtocolError("invalid host-data UID or payload")
@@ -575,6 +588,9 @@ class CortexCore:
         # And for each KIT_REPORT payload (the CyberBrick kit).
         self.kit_handler: Callable[[bytes], None] | None = None
         self.kit_handler_errors = 0
+        # And for each AMS_RESET_REPORT payload (the AMS numbering reset).
+        self.ams_reset_handler: Callable[[bytes], None] | None = None
+        self.ams_reset_handler_errors = 0
         self.bridge_to_host_messages = 0
         self.bridge_to_host_bytes = 0
         self.host_to_bridge_messages = 0
@@ -698,6 +714,14 @@ class CortexCore:
                     self.kit_handler(message.payload)
                 except Exception:  # noqa: BLE001 - see above
                     self.kit_handler_errors += 1
+            return
+        if message.kind == MessageType.AMS_RESET_REPORT:
+            # Never routed to a unit and never fatal.
+            if self.ams_reset_handler is not None:
+                try:
+                    self.ams_reset_handler(message.payload)
+                except Exception:  # noqa: BLE001 - see above
+                    self.ams_reset_handler_errors += 1
             return
         if message.kind == MessageType.ROSTER:
             generation, statuses = parse_roster(message)
@@ -1010,6 +1034,7 @@ class CortexDaemon:
 
 
 __all__ = [
+    "AMS_RESET_REPORT_PAYLOAD_SIZE", "AMS_RESET_REQUEST_PAYLOAD_SIZE",
     "ATTEST_CHALLENGE_SIZE", "ATTEST_REQUEST_PAYLOAD_SIZE",
     "BRIDGE_MESSAGES", "HOST_MESSAGES", "IDENTITY_FAILURE_PAYLOAD_SIZE",
     "IDENTITY_REQUEST_PAYLOAD_SIZE", "IDENTITY_TOKEN_SIZE",

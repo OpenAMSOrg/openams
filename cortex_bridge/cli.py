@@ -35,6 +35,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cortex_bridge import ams_firmware  # noqa: E402
+from cortex_bridge import ams_reset  # noqa: E402
 from cortex_bridge import ams_update  # noqa: E402
 from cortex_bridge import bridge_info  # noqa: E402
 from cortex_bridge import code_version  # noqa: E402
@@ -492,6 +493,184 @@ def cmd_kit(args) -> int:
         print("shot queued (P%d)" % args.p)
     for line in kit_lines(reply):
         print(line)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# ams-reset-ids (the AMS numbering, bridge 42 and later)
+# ---------------------------------------------------------------------------
+
+# How long the CLI waits for the relay's last reply, then for every AMS to go
+# offline once the bridge has forgotten them, and then for the user to switch
+# each one off and on again.
+AMS_RESET_REPLY_WAIT = 90.0
+AMS_RESET_GONE_WAIT = 30.0
+AMS_RESET_BACK_WAIT = 600.0
+
+
+def snapshot_units(args) -> dict:
+    """{uid: unit} from the bridge's snapshot (family and index), or {}
+    when the relay or the bridge cannot say."""
+    return {unit["uid"]: unit for unit in ams_units(args) if unit["uid"]}
+
+
+def numbering_lines(before: dict, after: dict, expected=()) -> list:
+    """Each AMS's family, its new index and the index it had."""
+    def index(unit):
+        value = (unit or {}).get("index")
+        return value if isinstance(value, int) else None
+
+    uids = sorted(set(after) | set(expected), key=lambda uid: (
+        index(after.get(uid)) is None, index(after.get(uid)) or 0, uid))
+    if not uids:
+        return ["The bridge did not report its AMS units; run "
+                "`cortex-bridge.py status`."]
+    lines = ["AMS numbering:"]
+    for uid in uids:
+        new, old = after.get(uid), before.get(uid)
+        family = (new or {}).get("family") or (old or {}).get("family")
+        lines.append("  %-12s %-10s %s (was %s)" % (
+            uid, ams_firmware.FAMILIES.get(family, "AMS"),
+            "index %d" % index(new) if index(new) is not None
+            else "not back yet",
+            "index %d" % index(old) if index(old) is not None
+            else "unknown"))
+    return lines
+
+
+def wait_units_gone(run_dir: Path, expected, *, seconds: float,
+                    sleep=time.sleep, clock=time.monotonic) -> list:
+    """Wait until none of ``expected`` is online (the bridge forgot them),
+    or ``seconds`` pass; returns those still online."""
+    deadline = clock() + seconds
+    while True:
+        still = reconnect.progress(read_status(run_dir), expected)["back"]
+        if not still or clock() >= deadline:
+            return still
+        sleep(1.0)
+
+
+def wait_rest_back(run_dir: Path, expected, missing, *, labels=None,
+                   sleep=time.sleep) -> list:
+    """Keep waiting, with no limit, until none of ``missing`` is offline,
+    naming each as it comes back; returns those still missing (none). The
+    caller stops it with Ctrl-C."""
+    missing = list(missing)
+    while missing:
+        sleep(2.0)
+        now = reconnect.progress(read_status(run_dir), expected)["missing"]
+        for uid in sorted(set(missing) - set(now)):
+            print("  %s is back" % reconnect.label(uid, labels), flush=True)
+        missing = now
+    return missing
+
+
+def reset_back_lines(expected, missing, labels=None) -> list:
+    """How many AMS came back after the reset, and which did not."""
+    if not missing:
+        return ["%d of %d AMS back online." % (len(expected), len(expected))]
+    return ["%d of %d AMS back; not back yet: %s. An AMS comes back only "
+            "when it is switched off and on again." % (
+                len(expected) - len(missing), len(expected),
+                ", ".join(reconnect.label(uid, labels) for uid in missing))]
+
+
+def cmd_ams_reset_ids(args, *, sleep=time.sleep, clock=time.monotonic,
+                      interactive=None) -> int:
+    run_dir = Path(args.run_dir)
+    state, idle = printer_activity(args.moonraker)
+    if state in ("printing", "paused"):
+        print("cortex-bridge: not while a print is %s." % state,
+              file=sys.stderr)
+        return 1
+    if idle == "Printing":
+        print("cortex-bridge: not while G-code is running; try again when "
+              "the printer is idle.", file=sys.stderr)
+        return 1
+    status = read_status(run_dir)
+    if not status or status.get("state") != "running":
+        print("cortex-bridge: the bridge relay is not running with a bridge "
+              "connected (`cortex-bridge.py status` says why).",
+              file=sys.stderr)
+        return 1
+    if not ams_reset.supported(status):
+        firmware = status.get("firmware") or {}
+        print("cortex-bridge: Cortex Bridge firmware %s cannot reset the AMS "
+              "numbering; version %d or later can. Run `cortex-bridge.py "
+              "update` first." % (firmware.get("version", "unknown"),
+                                  ams_reset.MIN_FIRMWARE), file=sys.stderr)
+        return 1
+    expected = reconnect.expected_uids(status,
+                                       configured_uids(Path(args.config_dir)))
+    labels = unit_labels(Path(args.config_dir))
+    before = snapshot_units(args)
+    print(ams_reset.USER_TEXT)
+    print("Klipper loses every AMS meanwhile and is restarted once they are "
+          "back.")
+    if not confirm("Reset the AMS numbering?", args.yes):
+        print("Cancelled.")
+        return 1
+
+    def show(line):
+        if line.get("status") == "started":
+            print("The bridge is resetting the AMS numbering.", flush=True)
+
+    try:
+        reply = ams_reset.ask_relay(run_dir, on_line=show,
+                                    timeout=AMS_RESET_REPLY_WAIT)
+    except (OSError, ValueError) as exc:
+        print("cortex-bridge: the relay did not answer (%s)." % exc,
+              file=sys.stderr)
+        return 1
+    if reply.get("status") != "power-cycle":
+        print("AMS numbering not reset: %s." % (
+            reply.get("message") or "the relay sent no answer"),
+            file=sys.stderr)
+        return 1
+    print(ams_reset.POWER_CYCLE_TEXT, flush=True)
+    wait_units_gone(run_dir, expected, seconds=AMS_RESET_GONE_WAIT,
+                    sleep=sleep, clock=clock)
+    print("Waiting up to %d min for every AMS to come back." % (
+        AMS_RESET_BACK_WAIT // 60), flush=True)
+    seen = wait_units_back(run_dir, expected, labels=labels,
+                           seconds=AMS_RESET_BACK_WAIT, sleep=sleep,
+                           clock=clock)
+    missing = seen["missing"]
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    if missing and interactive:
+        # Someone is at the terminal: keep waiting for the last AMS rather
+        # than give up while it is still off.
+        print("Still waiting for %s. Switch each one off and on again; "
+              "Ctrl-C stops waiting." % ", ".join(
+                  reconnect.label(uid, labels) for uid in missing),
+              flush=True)
+        try:
+            missing = wait_rest_back(run_dir, expected, missing,
+                                     labels=labels, sleep=sleep)
+        except KeyboardInterrupt:
+            print()
+            missing = reconnect.progress(read_status(run_dir),
+                                         expected)["missing"]
+    for line in reset_back_lines(expected, missing, labels):
+        print(line)
+    for line in numbering_lines(before, snapshot_units(args), expected):
+        print(line)
+    if missing:
+        # Klipper restarted now would stop on the missing AMS and stay
+        # stopped after it comes back.
+        print("Klipper was not restarted: it starts only once every AMS in "
+              "its config answers. When %s %s back, press FIRMWARE RESTART "
+              "in Mainsail." % (
+                  ", ".join(reconnect.label(uid, labels) for uid in missing),
+                  "is" if len(missing) == 1 else "are"))
+        return 1
+    if send_firmware_restart(args.moonraker):
+        print("Klipper restarted (FIRMWARE_RESTART).")
+        klipper_after_restart(args.moonraker, sent_at=clock(),
+                              labels=labels, sleep=sleep, clock=clock)
+    else:
+        print("Restart Klipper from Mainsail (FIRMWARE RESTART).")
     return 0
 
 
@@ -2175,6 +2354,14 @@ def parser() -> argparse.ArgumentParser:
     kit.add_argument("--run-dir", default=str(RUN_DIR))
     kit.add_argument("--json", action="store_true")
     kit.set_defaults(func=cmd_kit)
+
+    reset = commands.add_parser(
+        "ams-reset-ids", help="reset the AMS numbering (bridge firmware 42 "
+        "and later): every AMS goes offline, then you switch each one off "
+        "and on again")
+    reset.add_argument("--yes", action="store_true",
+                       help="do not ask for confirmation")
+    reset.set_defaults(func=cmd_ams_reset_ids)
 
     support = commands.add_parser(
         "support", help="write a support report with private details "

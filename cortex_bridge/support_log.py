@@ -62,6 +62,9 @@ _EVENT_FIELDS = {
     "ams_update_end": frozenset(("result", "reason", "before", "after")),
     # The CyberBrick kit (bridge 40) came or went.
     "kit_presence": frozenset(("present",)),
+    # The AMS numbering reset (bridge 42): asked, then the bridge's answer
+    # (started, power-cycle or a refusal).
+    "ams_reset": frozenset(("result",)),
 }
 
 _CODE_FIELDS = frozenset((

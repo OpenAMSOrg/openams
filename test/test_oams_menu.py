@@ -960,6 +960,51 @@ def test_a_setting_switches_with_one_click(bench):
     assert b.lcd.scripts[-1] == "OAMSM_SET_OPTION NAME=apply_pa_on_load VALUE=1"
 
 
+def bridge_can_reset(b, state="idle"):
+    """The relay's bridge can reset the AMS numbering (firmware 42)."""
+    b.manager._ams_reset_relay = {"available": True, "online": []}
+    if state != "idle":
+        b.manager._ams_reset_set(state)
+
+
+def test_reset_ams_ids_asks_before_it_resets_every_unit(bench):
+    b = bench()
+    b.lcd.home()
+    assert "Reset AMS IDs" not in b.lcd.open("Settings")   # no bridge 42
+    bridge_can_reset(b)
+    b.lcd.home()
+    assert b.lcd.open("Settings")[-1] == "Reset AMS IDs"
+    # A list of its own: nothing runs until "Yes, reset all".
+    assert b.lcd.scripts == []
+    b.lcd.home()
+    assert b.lcd.open("Settings", "Reset AMS IDs") == [
+        "..", "All AMS at once", "Yes, reset all"]
+    b.lcd.select("All AMS at once")
+    b.lcd.key("click")
+    assert b.lcd.scripts == []
+    b.lcd.select("Yes, reset all")
+    b.lcd.key("click")
+    assert b.lcd.scripts == ["OAMSM_RESET_AMS_IDS CONFIRM=1"]
+
+
+@pytest.mark.parametrize("state", ["printing", "paused"])
+def test_reset_ams_ids_is_hidden_during_a_print(bench, state):
+    b = bench()
+    bridge_can_reset(b)
+    b.printing(state)
+    b.lcd.home()
+    if "Settings" in b.lcd.entries():
+        assert "Reset AMS IDs" not in b.lcd.open("Settings")
+
+
+@pytest.mark.parametrize("state", ["running", "power_cycle"])
+def test_reset_ams_ids_is_hidden_while_a_reset_runs(bench, state):
+    b = bench()
+    bridge_can_reset(b, state)
+    b.lcd.home()
+    assert "Reset AMS IDs" not in b.lcd.open("Settings")
+
+
 def test_status_commands_answer_on_the_console(bench):
     b = bench()
     b.lcd.home()
@@ -1150,6 +1195,7 @@ def check_command(bench, line):
         "SET_GCODE_VARIABLE": {"MACRO", "VARIABLE", "VALUE"},
         "OAMSM_CLEAR_ERRORS": set(), "OAMSM_LOAD_FILAMENT_CANCEL": set(),
         "OAMSM_SELFTEST": set(), "OAMSM_CURRENT_LOADED_GROUP": set(),
+        "OAMSM_RESET_AMS_IDS": {"CONFIRM"},
     }
     assert command in allowed, line
     assert set(params) <= allowed[command], line
