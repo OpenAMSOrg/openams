@@ -52,9 +52,10 @@ class Runtime(object):
 
 
 def standby_manager(following=None, capable=True, print_state="standby",
-                    **lane_kw):
+                    enabled=True, **lane_kw):
     mgr, unit = restarted_manager(following=following, **lane_kw)
     mgr.runtime = Runtime(dict(mgr.runtime.get_state().lanes), mgr)
+    mgr.follower_standby_enabled = enabled
     unit.has_follower_standby = capable
     unit.follower_refusal = None
     stats = {"state": print_state}
@@ -280,6 +281,22 @@ class StandbyManagerTests(unittest.TestCase):
     def test_an_older_unit_keeps_todays_behaviour(self):
         mgr, unit, stats, now = standby_manager(following=None,
                                                 capable=False)
+        mgr._queue_standby(["fps1"])
+        tick(mgr, now)
+        self.assertEqual(unit.sent, [FORWARD])    # re-armed as before
+        tick(mgr, now, 1000.0)
+        stats["state"] = "printing"
+        tick(mgr, now, 1.0)
+        tick(mgr, now, REFRESH + 1.0)
+        stats["state"] = "complete"
+        settle(mgr, now)
+        self.assertEqual(unit.sent, [FORWARD])
+        self.assertIs(lane_of(mgr).following, True)
+
+    def test_standby_is_off_unless_the_config_asks_for_it(self):
+        # A capable unit behaves exactly like an older one by default.
+        mgr, unit, stats, now = standby_manager(following=None,
+                                                enabled=False)
         mgr._queue_standby(["fps1"])
         tick(mgr, now)
         self.assertEqual(unit.sent, [FORWARD])    # re-armed as before

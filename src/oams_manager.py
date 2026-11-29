@@ -275,6 +275,10 @@ class OAMSManager(oams_ext.ManagerHooks):
         # appear in the config; lower = snappier runout reaction, more CPU.
         self.monitor_interval = config.getfloat(
             "monitor_interval", S.MONITOR_INTERVAL, above=0.0)
+        # Follower standby is off unless asked for: with it on, an AMS 2 Pro
+        # stopped reacting to newly inserted filament between prints.
+        self.follower_standby_enabled = config.getboolean(
+            "follower_standby", False)
         self._ext_init(config)
         # H16: how long a load/unload waits for a unit to finish positioning a
         # freshly inserted spool before the reducer refuses it. Zero disables
@@ -1952,8 +1956,10 @@ class OAMSManager(oams_ext.ManagerHooks):
 
     def _standby_capable(self, lane):
         """Whether the lane's loaded unit can rest its follower in standby
-        (AMS_CAP_FOLLOWER_STANDBY). Every other unit keeps the follower as
-        before."""
+        (AMS_CAP_FOLLOWER_STANDBY) and `follower_standby: True` asks for it.
+        Every other unit keeps the follower as before."""
+        if not getattr(self, "follower_standby_enabled", False):
+            return False
         units = getattr(self, "oam_by_idx", None) or {}
         unit = units.get(lane.unit[0]) if lane.unit is not None else None
         return bool(getattr(unit, "has_follower_standby", False))

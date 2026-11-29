@@ -53,8 +53,14 @@ If a load reaches the toolhead but the extruder macro fails, OpenAMS says so
 not unwind. Leaving the filament loaded with its follower armed is safer
 than a blind rewind.
 
-On a unit with follower standby (a Cortex Bridge that publishes
-`AMS_CAP_FOLLOWER_STANDBY`), the follower rests whenever the printer is not
+Follower standby is off by default for now: the follower stays armed while
+a lane is loaded, as it did before bridge firmware 41. With standby on, an
+AMS 2 Pro stopped reacting to newly inserted filament between prints. To try
+it anyway, set `follower_standby: True` in `[oams_manager]` and restart
+Klipper.
+
+With `follower_standby: True`, on a unit with follower standby (a Cortex
+Bridge that publishes `AMS_CAP_FOLLOWER_STANDBY`), the follower rests whenever the printer is not
 printing, loading or unloading: once no G-code has run for about 30 s after a
 print ends or a load or unload finishes, and when Klipper starts or the unit
 reconnects. The loaded bay stays known.
