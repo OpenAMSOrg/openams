@@ -896,8 +896,10 @@ class OAMSManager(oams_ext.ManagerHooks):
                       and getattr(oam, "link_reachable", None) is not False)
             # A unit configured again whose follower stop is unconfirmed.
             unstopped = getattr(oam, "reattach_stop_pending", False) is True
+            # A unit whose session went without a word (the session probe).
+            dropped = getattr(oam, "session_dropped", None) is not None
             if (getattr(oam, "session_lost", None) is None and not silent
-                    and not unstopped):
+                    and not unstopped and not dropped):
                 tries.pop(name, None)
                 continue
             supported = getattr(oam, "session_reattach_supported", None)
@@ -905,14 +907,86 @@ class OAMSManager(oams_ext.ManagerHooks):
                 continue
             entry = tries.get(name)
             if entry is None:
+                # What took the session, for the message once it is back: a
+                # unit whose host watchdog fired says so (session_lost); any
+                # other unit lost it without one (a bridge dropping it).
+                cause = ("stall" if getattr(oam, "session_lost", None)
+                         is not None else "dropped")
                 entry = tries[name] = {"next": now + self.REATTACH_FIRST_S,
                                        "wait": self.REATTACH_FIRST_S,
-                                       "running": False, "tries": 0}
+                                       "running": False, "tries": 0,
+                                       "cause": cause}
             if entry["running"] or now < entry["next"]:
                 continue
             entry["running"] = True
             self.reactor.register_callback(
                 lambda eventtime, name=name: self._reattach_unit(name))
+
+    def _probe_sessions(self, now):
+        """Ask each unit that can re-attach, every SESSION_PROBE_S, whether
+        its session is still configured. A Cortex Bridge can drop a slot's
+        session without a word to Klipper (bridge 48 at each USB-session
+        change and after an error on its link with the host); its stats then
+        stop, but anything else that keeps answering for the slot must not
+        hide it. A unit found unconfigured is settled as a silent one
+        and re-attached. Each probe runs in a reactor callback of its own,
+        because it waits for the reply."""
+        probes = self.__dict__.setdefault("_session_probe", {})
+        reattaching = self.__dict__.get("_reattach", {})
+        for name, oam in self.oams.items():
+            supported = getattr(oam, "session_reattach_supported", None)
+            interval = getattr(oam, "SESSION_PROBE_S", None)
+            if not callable(supported) or not interval:
+                probes.pop(name, None)
+                continue
+            entry = probes.get(name)
+            if entry is None:
+                probes[name] = {"next": now + interval, "running": False}
+                continue
+            if entry["running"] or now < entry["next"]:
+                continue
+            entry["next"] = now + interval
+            # A unit already lost, silent, unreachable or being brought back
+            # is the re-attach's; it is asked again after the next interval.
+            if self._probe_skips(name, oam) or not supported():
+                continue
+            entry["running"] = True
+            self.reactor.register_callback(
+                lambda eventtime, name=name: self._probe_unit_session(name))
+
+    def _probe_skips(self, name, oam):
+        """Whether a unit is the re-attach's business already (lost, silent,
+        unreachable, link down, dropped, or being brought back), so the
+        session probe leaves it alone."""
+        return (getattr(oam, "session_lost", None) is not None
+                or getattr(oam, "unreachable", None) is not None
+                or getattr(oam, "session_dropped", None) is not None
+                or getattr(oam, "reattach_stop_pending", False) is True
+                or getattr(oam, "link_reachable", None) is False
+                or name in self.__dict__.get("_reattach", {}))
+
+    def _probe_unit_session(self, name):
+        oam = self.oams.get(name)
+        entry = self.__dict__.setdefault("_session_probe", {}).get(name)
+        result = None
+        try:
+            result = oam.probe_session() if oam is not None else None
+        except Exception as exc:
+            logging.warning("OAMS %s: session probe failed: %s", name, exc)
+        if entry is not None:
+            entry["running"] = False
+        # The answer took a while: what happened meanwhile wins (a re-attach
+        # begun, the unit found silent or its link down), so the same unit is
+        # never settled twice.
+        if result is not False or oam is None or self._probe_skips(name, oam):
+            return
+        oam.session_dropped = ("%s reports its session not configured, with"
+                               " no message from it; configuring it again"
+                               % name)
+        logging.warning("OAMS %s: %s", name, oam.session_dropped)
+        # Its work in flight is settled as for a unit gone silent (its
+        # session is gone: nothing it was doing goes on).
+        self.unit_session_lost(oam.oams_idx, oam.session_dropped)
 
     def _reattach_unit(self, name):
         oam = self.oams.get(name)
@@ -934,6 +1008,7 @@ class OAMSManager(oams_ext.ManagerHooks):
                 entry["next"] = self.reactor.monotonic() + entry["wait"]
         if not ok:
             return
+        cause = (entry or {}).get("cause", "stall")
         self._reattach.pop(name, None)
         # The loaded lane's follower comes back through the bounded re-arm
         # loop, as after a silence or a restart; nothing else moves.
@@ -944,8 +1019,10 @@ class OAMSManager(oams_ext.ManagerHooks):
         if callable(respond):
             paused = getattr(self.printer.lookup_object("pause_resume", None),
                              "is_paused", False)
-            respond("OpenAMS: %s is connected again after the host stalled%s"
-                    % (name, "; RESUME continues the print" if paused else ""))
+            respond("OpenAMS: %s is connected again after %s%s"
+                    % (name, "the host stalled" if cause == "stall"
+                       else "its session was lost",
+                       "; RESUME continues the print" if paused else ""))
 
     def _rearm_followers_of_unit(self, oams_idx):
         """A unit back after a silence (a power cycle, a firmware update)
@@ -1468,6 +1545,7 @@ class OAMSManager(oams_ext.ManagerHooks):
             # G-code mutex while the print runs a long command) run in their
             # own reactor callback, so this tick never waits for them.
             self._check_unit_silence(eventtime, defer=True)
+            self._probe_sessions(eventtime)
             self._reattach_lost_sessions(eventtime)
             self._requery_down_links(eventtime)
             self._auto_light_clears(eventtime)

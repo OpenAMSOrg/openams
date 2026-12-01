@@ -2303,6 +2303,44 @@ class OAMS(oams_ext.UnitHooks):
                                    + self.REATTACH_STOP_WAIT_S)
         return False
 
+    #: How often the manager asks a unit that can re-attach (a Cortex Bridge
+    #: slot) whether its session is still configured: a session can go
+    #: without a word to Klipper (bridge 48 at each USB-session change), and
+    #: the unit's stats are not the only thing that may keep answering.
+    SESSION_PROBE_S = 45.0
+
+    def probe_session(self):
+        """Ask the unit whether its session is still configured (Klipper's
+        get_config). Returns True (configured), False (not configured and not
+        shut down: the session went without a word), or None (cannot tell, or
+        a latched shutdown, which the unit reports itself). Runs in a reactor
+        callback of its own: it waits for the reply. Moves nothing."""
+        if not self.session_reattach_supported():
+            return None
+        error = None
+        try:
+            get_config = self.mcu.lookup_query_command(
+                *self.GET_CONFIG_FORMATS)
+            params = get_config.send() or {}
+        except Exception as exc:
+            params, error = {}, exc
+        answered = "is_config" in params
+        # One line when the unit stops answering the probe and one when it
+        # answers again; never a line per probe while it stays silent.
+        if answered == getattr(self, "_probe_unanswered", False):
+            self._probe_unanswered = not answered
+            if answered:
+                logging.info("OAMS unit %s: the session probe is answered"
+                             " again", self.oams_idx)
+            else:
+                logging.warning("OAMS unit %s: the session probe got no"
+                                " answer (%s); asking again every %.0f s",
+                                self.oams_idx, error or "no reply",
+                                self.SESSION_PROBE_S)
+        if not answered or params.get("is_shutdown"):
+            return None
+        return bool(params.get("is_config"))
+
     #: reattach_session results.
     REATTACHED = "reattached"      # configured again, and in sync
     SESSION_INTACT = "intact"      # the unit's session never went away
@@ -2329,6 +2367,7 @@ class OAMS(oams_ext.UnitHooks):
         configured = params.get("is_config") and not params.get("is_shutdown")
         if (configured and getattr(self, "session_lost", None) is None
                 and not getattr(self, "reattach_stop_pending", False)):
+            self.session_dropped = None
             return self.SESSION_INTACT
         if not configured:
             commands, send = self._mcu_session_config()
@@ -2355,6 +2394,7 @@ class OAMS(oams_ext.UnitHooks):
                             " again", self.oams_idx)
             return self.REATTACH_FAILED
         self.reattach_stop_pending = False
+        self.session_dropped = None
         self._session_restored_at = self.reactor.monotonic()
         if getattr(self, "session_lost", None) is not None:
             self.session_lost = None
@@ -2403,8 +2443,14 @@ class OAMS(oams_ext.UnitHooks):
             tag_reader = getattr(self, "tag_reader", None)
             if not was_ready and tag_reader is not None:
                 tag_reader.note_hardware_ready()
-            self.last_stats_time = params.get("#receive_time",
-                                              self.reactor.monotonic())
+            # A sign of life only for a unit that never sent oams_cmd_stats.
+            # A Cortex Bridge keeps answering this query for a slot whose
+            # session it dropped (bridge 48 resets every slot's session at a
+            # USB-session change, telling Klipper nothing); counted as life,
+            # it kept an AMS HT from ever looking silent, so it was never
+            # re-attached and refused every command until FIRMWARE_RESTART.
+            if last_stats is None:
+                self.last_stats_time = now
         self._publish_telemetry("board", data)
 
     #: How recent an oams_cmd_stats must be for an AMS HT's board status not
