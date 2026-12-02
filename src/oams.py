@@ -478,6 +478,27 @@ class OAMS(oams_ext.UnitHooks):
                               fault=(None if code == OAMS_OP_CODE_SUCCESS
                                      else self._latched_fault_text()))))
 
+    def _rewind_step(self):
+        """The step a calibration needs before it can run again while this
+        unit's filament is still past its hub ("" when it is not): the
+        calibration is refused until that bay is rewound."""
+        bays = self._bays_past_hub()
+        if not bays:
+            return ""
+        return ("rewind the filament still past its hub with OAMS_UNLOAD_SPOOL"
+                " OAMS=%d%s, " % (self.oams_idx,
+                                  "" if len(bays) == 1
+                                  else " SPOOL=<bay>"))
+
+    def _latched_fault_names(self):
+        """The names of the faults the unit reports latched, from its domain
+        telemetry; empty when none is latched or known."""
+        domain = (getattr(self, "_telemetry", None) or {}).get("domain") or {}
+        return [domain.get("%s_fault_name" % kind)
+                for kind in ("motion", "system", "dryer")
+                if domain.get("%s_fault" % kind)
+                and domain.get("%s_fault_name" % kind) not in (None, "none")]
+
     def _latched_fault_text(self):
         """The unit's latched fault with its recovery hint, from the domain
         telemetry (C2 section 5.7); None when nothing is latched or known."""
@@ -2095,6 +2116,7 @@ class OAMS(oams_ext.UnitHooks):
     def _handle_disconnect(self):
         self.hardware_snapshot_ready = False
         self._drop_held_load()
+        self._drop_hub_hold()
         self._ext_disconnect()
         if self._telemetry_timer is not None:
             self.reactor.unregister_timer(self._telemetry_timer)
@@ -2438,6 +2460,7 @@ class OAMS(oams_ext.UnitHooks):
                     [int(bool(data["filament_present"])), 0, 0, 0], now)
                 self.hub_hes_value = [
                     int(bool(data["hub_filament_present"])), 0, 0, 0]
+                self._hub_readings = getattr(self, "_hub_readings", 0) + 1
             was_ready = getattr(self, "hardware_snapshot_ready", False)
             self.hardware_snapshot_ready = True
             tag_reader = getattr(self, "tag_reader", None)
@@ -2695,8 +2718,9 @@ class OAMS(oams_ext.UnitHooks):
             self.set_led_error(i, 0)
         # CLEAR_ERRORS is the resync point: any replies still owed for
         # abandoned ops are no longer wanted, and a refused load waiting to
-        # be sent again is not sent.
+        # be sent again is not sent, nor a completion held for its hub check.
         self._drop_held_load()
+        self._drop_hub_hold()
         self._gen_queue.clear()
         self._active_action = None
         self._active_gen = None
@@ -3259,6 +3283,19 @@ class OAMS(oams_ext.UnitHooks):
         if self.runtime is not None:
             lane = self.runtime.get_state().lanes.get(self.fps_name)
             unit = lane.unit if lane is not None else None
+            if (unit is None and lane is not None
+                    and lane.op == S.OP_UNLOADED):
+                bays = self._bays_past_hub()
+                if requested is None and len(bays) > 1:
+                    raise gcmd.error(
+                        "The hub sensors of %s see filament; name the one to"
+                        " unload with SPOOL=<bay>"
+                        % ", ".join(self.spool_label(b) for b in bays))
+                bay = requested if requested in bays else (
+                    bays[0] if requested is None and bays else None)
+                if bay is not None:
+                    self._rewind_untracked(gcmd, bay)
+                    return
             if unit is None or unit[0] != self.oams_idx:
                 self.set_oams_follower(0, FOLLOWER_REVERSE)
                 gcmd.respond_info("No spool loaded on this OAMS; nothing to"
@@ -3292,6 +3329,28 @@ class OAMS(oams_ext.UnitHooks):
         else:
             self.set_oams_follower(0, FOLLOWER_REVERSE)
             raise gcmd.error(self._result_message(code, "unload"))
+
+    def _bays_past_hub(self):
+        hub = list(getattr(self, "hub_hes_value", None) or ())
+        return [b for b in range(min(getattr(self, "bay_count", len(hub)),
+                                     len(hub))) if hub[b]]
+
+    def _rewind_untracked(self, gcmd, bay):
+        """The lane holds nothing, but this unit's hub sensor sees filament
+        in `bay` (the host lost track of it, after an unload the unit
+        reported done too early, say): the user's unload rewinds it, and the
+        lane stays unloaded."""
+        self.current_spool = bay
+        result = self.runtime.request(
+            self.fps_name, S.RewindBay(self.fps_name, (self.oams_idx, bay))
+        ).wait()
+        if result.ok:
+            gcmd.respond_info(result.message)
+            return
+        lane = self.runtime.get_state().lanes.get(self.fps_name)
+        if lane is None or lane.unit != (self.oams_idx, bay):
+            self.current_spool = None   # refused before anything started
+        raise gcmd.error(result.message)
 
     cmd_OAMS_FOLLOWER_help = "Enable or disable the follower and set its direction"
 
@@ -3599,12 +3658,55 @@ class OAMS(oams_ext.UnitHooks):
         self._send_ams_ht_control(
             self.ams_ht_clear_fault_cmd, [], "%s fault clear" % label, gcmd)
         self._note_fault_clear_sent()
+        self._reset_unit_error_state()
         gcmd.respond_info(
             "%s: fault clear accepted; checking the result in %.0fs"
             % (label, self.CLEAR_FAULT_CHECK_S))
         self.reactor.register_timer(
             self._clear_fault_check,
             self.reactor.monotonic() + self.CLEAR_FAULT_CHECK_S)
+
+    def _reset_unit_error_state(self):
+        """After this unit's own fault clear, the rest of what Reset
+        (OAMSM_CLEAR_ERRORS) does for this unit, so it is usable again after
+        a jam: its own error state, and its lane checked against the sensors
+        (a loaded lane whose hub reads clear is unloaded; a lane is never
+        marked loaded). Only when nothing runs on it. True when done."""
+        runtime = getattr(self, "runtime", None)
+        if (runtime is None
+                or getattr(self, "action_status", None) is not None
+                or getattr(self, "_active_action", None) is not None
+                or getattr(self, "_hub_hold", None) is not None):
+            return False
+        lane = runtime.get_state().lanes.get(getattr(self, "fps_name", None))
+        if lane is None or (
+                lane.op in (S.OP_LOADING, S.OP_UNLOADING, S.OP_CALIBRATING)
+                or lane.runout == S.RUNOUT_LOADING):
+            return False
+        self.clear_errors()
+        if ((lane.unit is None or lane.unit[0] == self.oams_idx)
+                and self._readings_fresh()):
+            runtime.dispatch(S.ResyncLane(self.fps_name,
+                                          unit_idx=self.oams_idx))
+        logging.info("OAMS[%s]: fault clear: error state reset and lane %s"
+                     " read again", self.oams_idx,
+                     getattr(self, "fps_name", None))
+        return True
+
+    def _readings_fresh(self):
+        """Whether this unit's sensor readings can be trusted now: it is
+        reachable, and its stats (or, for a unit that sends none, its board
+        status) came within BOARD_STATS_FRESH_S. A stale hub reading (just
+        re-attached, or silent) must not unload a lane that is loaded."""
+        if (getattr(self, "unreachable", None) is not None
+                or getattr(self, "session_lost", None) is not None
+                or getattr(self, "link_reachable", None) is False):
+            return False
+        last = getattr(self, "_cmd_stats_time", None)
+        if last is None:
+            last = getattr(self, "last_stats_time", None)
+        return (last is not None
+                and self.reactor.monotonic() - last <= self.BOARD_STATS_FRESH_S)
 
     def _clear_fault_check(self, eventtime):
         domain = self._telemetry.get("domain")
@@ -3860,6 +3962,17 @@ class OAMS(oams_ext.UnitHooks):
             )
         if code == OAMS_OP_CODE_ERROR_KLIPPER_CALL:
             return "PTFE calibration was stopped by Klipper."
+        if code == OAMS_OP_CODE_ERROR_UNSPECIFIED:
+            # The unit refused it: after a failed operation, most often
+            # because that failure is still latched (a jam, motion_timeout).
+            latched = self._latched_fault_names()
+            return ("Cannot calibrate %s: the AMS refused it%s. Press Clear"
+                    " errors (OAMSM_CLEAR_ERRORS), or run OAMS_CLEAR_FAULT"
+                    " OAMS=%d, %sthen calibrate again."
+                    % (self.spool_label(spool),
+                       " because %s is latched from its last failed"
+                       " operation" % ", ".join(latched) if latched else "",
+                       self.oams_idx, self._rewind_step()))
         if code == OAMS_OP_CODE_CANCEL:
             return "PTFE calibration was cancelled."
         if code == OAMS_OP_CODE_TIMEOUT:
@@ -4066,6 +4179,11 @@ class OAMS(oams_ext.UnitHooks):
         caps = getattr(self, "capabilities", None) or {}
         if code == OAMS_OP_CODE_SUCCESS:
             return None
+        # A failure the host itself found (an unload whose hub still sees
+        # filament) says so in its own words.
+        own = self.__dict__.pop("_completion_reason", None)
+        if own:
+            return own
         loading = getattr(self, "status_loading", None)
         if (code == OAMS_OP_CODE_ERROR_BUSY and loading is not None
                 and getattr(self, "_completed_action", None) == loading):
@@ -4094,12 +4212,20 @@ class OAMS(oams_ext.UnitHooks):
                      if name == "ERROR_BASE"), None)
         if base is not None and base <= value < base + 0x100:
             error = value - base
+            # After a failed calibration there is no Retry: Clear errors,
+            # then calibrate again.
+            rewind = self._rewind_step() if calibrating else ""
+            then = ("Retry" if not calibrating
+                    else "press Clear errors (OAMSM_CLEAR_ERRORS) and"
+                         " calibrate again" if not rewind
+                    else "press Clear errors (OAMSM_CLEAR_ERRORS), %sand"
+                         " calibrate again" % rewind)
             if error == 0x17:
                 # The AMS's own feeder stall: the jam dialog on a Bambu printer.
                 return ("the AMS reported a jam (error 0x17): its feeder"
                         " stalled, on a spool that turns hard (a cardboard"
                         " spool, a tangle) or filament caught near the AMS;"
-                        " free it, then Retry")
+                        " free it, then %s" % then)
             if error == 0x12:
                 # The bridge's motor drive fault. On voron350 (2026-11-11) the
                 # AMS 2 Pro raised it when its feeder pulled back against
@@ -4107,7 +4233,7 @@ class OAMS(oams_ext.UnitHooks):
                 return ("the AMS reported a feeder motor fault (error 0x12):"
                         " a feeder could not turn, most often because the"
                         " filament is held (caught at the toolhead, or tight"
-                        " on the spool); free it, then Retry")
+                        " on the spool); free it, then %s" % then)
             return "the AMS reported error 0x%02x" % error
         name = names.get(value)
         if name == "FEED_OVERRUN":
@@ -4174,6 +4300,9 @@ class OAMS(oams_ext.UnitHooks):
             params.get("#receive_time", self.reactor.monotonic()))
         self.hub_hes_value = [params["hub_hes_value_0"], params["hub_hes_value_1"],
                               params["hub_hes_value_2"], params["hub_hes_value_3"]]
+        # A fresh hub reading, for an unload waiting to see its bay's hub
+        # clear (_hub_hold_tick).
+        self._hub_readings = getattr(self, "_hub_readings", 0) + 1
         self.encoder_clicks = params["encoder_clicks"]
         was_ready = getattr(self, "hardware_snapshot_ready", False)
         self.hardware_snapshot_ready = True
@@ -4206,28 +4335,121 @@ class OAMS(oams_ext.UnitHooks):
             lambda et, params=params: self._apply_action_status(
                 params, wire_gen=params["gen"]))
 
-    def _clear_hub_after_unload(self):
-        """Mirror the hub HES the firmware just read as clear.
+    #: An unload that the unit reports done counts only once the unloaded
+    #: bay's hub sensor reads clear. The unit ends an unload when it sees that
+    #: hub clear, but the readings reach the host only in its periodic stats,
+    #: so a success that arrives while the cached reading still sees filament
+    #: waits for a fresh reading, at most this long. A unit that reported
+    #: done while its hub still saw filament (one that lost track of the
+    #: loaded bay in a restart) had OpenAMS call the spool unloaded with the
+    #: filament still at the toolhead.
+    UNLOAD_HUB_SETTLE_S = 2.0
+    HUB_HOLD_POLL_S = 0.05
 
-        An unload ends when the unloaded bay's hub HES clears, and the unit
-        reports success at once, but the hub readings reach the host only in
-        the periodic oams_cmd_stats (every 450 ms on legacy firmware). Until
-        the next one arrives, the cached bit would still say "filament in the
-        hub", and a load issued right after the unload (every toolchange)
-        would be refused by the reducer's hub check. The bay is the one the
-        driver loaded, or, when that is unknown (after a restart), the only
-        hub that reads filament, which is the bay the firmware unloads. Stats
-        sent before the completion are handled before it, so a stale reading
-        cannot overwrite this afterwards."""
+    def _unload_bay(self):
+        """The bay an unload just took back: the one the driver loaded or,
+        when that is unknown (after a restart), the only hub that reads
+        filament; None when it cannot tell."""
         hub = list(getattr(self, "hub_hes_value", None) or ())
         bay = self.current_spool
         if bay is None:
             count = getattr(self, "bay_count", len(hub))
             on = [b for b, v in enumerate(hub[:count]) if v]
             bay = on[0] if len(on) == 1 else None
-        if bay is not None and 0 <= bay < len(hub) and hub[bay]:
-            hub[bay] = 0
-            self.hub_hes_value = hub  # a fresh list, as _oams_cmd_stats does
+        return bay
+
+    def _hub_sees(self, bay):
+        hub = getattr(self, "hub_hes_value", None) or ()
+        return bay is not None and 0 <= bay < len(hub) and bool(hub[bay])
+
+    def _start_hub_check(self, bay):
+        """At a successful unload: when the bay's hub still reads filament,
+        hold the completion until a fresh reading (_complete starts the
+        wait). True when it is held."""
+        if not self._hub_sees(bay) or getattr(self, "reactor", None) is None:
+            if bay is not None and hasattr(self, "name"):
+                logging.info("OAMS[%s]: unload done; the hub of %s reads"
+                             " clear", self.oams_idx, self.spool_label(bay))
+            return False
+        self._hub_hold_new = {"bay": bay,
+                              "readings": getattr(self, "_hub_readings", 0)}
+        return True
+
+    def _unloaded(self):
+        self.current_spool = None
+        self._note_rewound("unload")
+        self._schedule_stale_motion_clear()
+
+    def _complete(self, code, value, gen):
+        """Hand the completion to the store, unless a hub check holds it."""
+        hold = self.__dict__.pop("_hub_hold_new", None)
+        if hold is not None:
+            now = self.reactor.monotonic()
+            hold.update(code=code, value=value, gen=gen, since=now,
+                        deadline=now + self.UNLOAD_HUB_SETTLE_S)
+            self._hub_hold = hold
+            # Still in progress for whoever waits on the driver's sentinel.
+            self.action_status = self.status_unloading
+            self._hub_hold_timer = self.reactor.register_timer(
+                self._hub_hold_tick, now + self.HUB_HOLD_POLL_S)
+            return
+        if self.on_action_complete is not None:
+            self.on_action_complete(code, value, gen)
+
+    def _hub_hold_tick(self, eventtime):
+        hold = getattr(self, "_hub_hold", None)
+        if hold is None:
+            return self.reactor.NEVER
+        fresh = getattr(self, "_hub_readings", 0) > hold["readings"]
+        sees = self._hub_sees(hold["bay"])
+        if (fresh and not sees) or eventtime >= hold["deadline"]:
+            self._end_hub_hold(clear=not sees)
+            return self.reactor.NEVER
+        return eventtime + self.HUB_HOLD_POLL_S
+
+    def _end_hub_hold(self, clear):
+        hold, self._hub_hold = self._hub_hold, None
+        self._hub_hold_timer = None
+        self.action_status = None
+        code, value, gen = hold["code"], hold["value"], hold["gen"]
+        logging.info("OAMS[%s]: unload completion held %.2f s for the hub of"
+                     " %s: %s", self.oams_idx,
+                     self.reactor.monotonic() - hold["since"],
+                     self.spool_label(hold["bay"]),
+                     "clear" if clear else "still seeing filament")
+        if clear:
+            self._unloaded()
+        else:
+            label = self.spool_label(hold["bay"])
+            code = OAMS_OP_CODE_ERROR_UNSPECIFIED
+            self.action_status_code = code
+            self._completion_reason = (
+                "the AMS reported the unload done, but its hub sensor still"
+                " sees the filament of %s, so it did not come back past the"
+                " hub; OpenAMS keeps it loaded. Check where the filament"
+                " stopped, then unload again (OPENAMS_UNLOAD cuts and ejects"
+                " first)" % label)
+            logging.warning("OAMS[%s]: unload of %s reported done with the"
+                            " hub still seeing filament after %.1f s; kept"
+                            " loaded", self.oams_idx, label,
+                            self.UNLOAD_HUB_SETTLE_S)
+        if self.on_action_complete is not None:
+            self.on_action_complete(code, value, gen)
+
+    def _drop_hub_hold(self):
+        """Reset, or a lost session: a held completion is no longer wanted."""
+        self.__dict__.pop("_hub_hold_new", None)
+        if getattr(self, "_hub_hold", None) is None:
+            return
+        timer = getattr(self, "_hub_hold_timer", None)
+        if timer is not None:
+            try:
+                self.reactor.unregister_timer(timer)
+            except Exception:
+                pass
+        self._hub_hold = None
+        self._hub_hold_timer = None
+        self.action_status = None
 
     def _apply_action_status(self, params, wire_gen=None, released=False):
         """One action status from the unit. ``released`` is a held load
@@ -4271,10 +4493,8 @@ class OAMS(oams_ext.UnitHooks):
                 self._note_arrival_distance(self._pending_bay,
                                             params.get("value"))
             elif action == self.status_unloading and code == OAMS_OP_CODE_SUCCESS:
-                self._clear_hub_after_unload()
-                self.current_spool = None
-                self._note_rewound("unload")
-                self._schedule_stale_motion_clear()
+                if not self._start_hub_check(self._unload_bay()):
+                    self._unloaded()
         else:
             # Follower/coast/stop notifications and anything unrecognized are
             # NOT op completions: dispatching them would falsely complete (or
@@ -4321,9 +4541,7 @@ class OAMS(oams_ext.UnitHooks):
             gen = self._gen_queue.popleft()
         else:
             gen = None
-        if self.on_action_complete is not None:
-            self.on_action_complete(self.action_status_code,
-                                    self.action_status_value, gen)
+        self._complete(self.action_status_code, self.action_status_value, gen)
 
     def _note_rewound(self, kind):
         """The unit's own unload, or a calibration that ended with its return
@@ -4539,10 +4757,8 @@ class OAMS(oams_ext.UnitHooks):
                 self.current_spool = self._pending_bay
             elif (action == self.status_unloading
                   and code == OAMS_OP_CODE_SUCCESS):
-                self._clear_hub_after_unload()
-                self.current_spool = None
-                self._note_rewound("unload")
-                self._schedule_stale_motion_clear()
+                if not self._start_hub_check(self._unload_bay()):
+                    self._unloaded()
             self._active_action = None
             self._active_gen = None
             # Publish the completion sentinel last.
@@ -4553,8 +4769,7 @@ class OAMS(oams_ext.UnitHooks):
                 " action=%s gen=%s (active action=%s gen=%s)",
                 self.oams_idx, action, gen,
                 self._active_action, self._active_gen)
-        if self.on_action_complete is not None:
-            self.on_action_complete(code, value, gen)
+        self._complete(code, value, gen)
 
     # -------------------------------------------------------------- utilities
 

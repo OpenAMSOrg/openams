@@ -111,7 +111,8 @@ class Runtime:
             # is waiting for. Crashes on OTHER actions (Cancel, a completion,
             # a tick) must NOT fail an unrelated op in flight — its own
             # completion or deadline will settle it.
-            if isinstance(action, (S.Load, S.LoadBay, S.Unload, S.Calibrate)):
+            if isinstance(action, (S.Load, S.LoadBay, S.Unload, S.Calibrate,
+                                   S.RewindBay)):
                 self._settle(action.fps, S.OpResult(False, None,
                              "internal error (see klippy.log)"))
             return self.system
@@ -162,7 +163,8 @@ class Runtime:
         # has changed if a Stop came meanwhile.
         hook = getattr(self, "before_motion", None)
         if hook is not None and isinstance(
-                action, (S.Load, S.LoadBay, S.Unload, S.Calibrate)):
+                action, (S.Load, S.LoadBay, S.Unload, S.Calibrate,
+                         S.RewindBay)):
             refusal = hook(fps)
             if refusal:
                 completion.complete(S.OpResult(False, None, refusal))

@@ -326,10 +326,60 @@ class GenSourcingTests(unittest.TestCase):
         self.assertEqual(o.current_spool, 3)
 
 
-class UnloadClearsHubTests(unittest.TestCase):
-    """An unload ends when the hub HES clears; the next stats message carrying
-    that reading can arrive up to 450 ms later. A load right after the unload
-    must not be refused on the stale hub bit."""
+class _HubReactor(object):
+    """Klipper's reactor timers on a clock the test moves."""
+
+    NEVER = 9999999999999999.0
+
+    def __init__(self):
+        self.now = 100.0
+        self.timers = []
+
+    def monotonic(self):
+        return self.now
+
+    def register_timer(self, callback, waketime=NEVER):
+        timer = [callback, waketime]
+        self.timers.append(timer)
+        return timer
+
+    def unregister_timer(self, timer):
+        if timer in self.timers:
+            self.timers.remove(timer)
+
+    def advance(self, seconds, step=0.05):
+        end = self.now + seconds
+        while True:
+            for timer in [t for t in self.timers if t[1] <= self.now]:
+                if timer in self.timers:
+                    timer[1] = timer[0](self.now)
+                    if timer[1] >= self.NEVER and timer in self.timers:
+                        self.timers.remove(timer)
+            if self.now >= end - 1e-9:
+                return
+            self.now = min(end, self.now + step)
+
+
+class UnloadHubCheckTests(unittest.TestCase):
+    """An unload counts only once the unloaded bay's hub sensor reads clear.
+    The unit ends an unload when it sees that hub clear, but the readings
+    reach the host only in the periodic stats: a success that arrives while
+    the cached reading still sees filament waits for a fresh reading, at most
+    UNLOAD_HUB_SETTLE_S. A unit that reported done while its hub still saw
+    filament (it had lost track of the bay in a restart) had OpenAMS call the
+    spool unloaded with the filament still at the toolhead."""
+
+    def make(self, use_gen_protocol, hub, current=None):
+        o = make_oams(use_gen_protocol=use_gen_protocol)
+        o.reactor = _HubReactor()
+        o.name = "oams ams1"
+        o.bay_count = 4
+        o.hub_hes_value = list(hub)
+        o.current_spool = current
+        o._hub_readings = 0
+        if not use_gen_protocol:
+            o._gen_queue.append(5)
+        return o
 
     def unload_success(self, o, **kw):
         o.action_status = oams.OAMS_STATUS_UNLOADING
@@ -337,55 +387,152 @@ class UnloadClearsHubTests(unittest.TestCase):
             {"action": oams.OAMS_STATUS_UNLOADING,
              "code": S.OAMS_OP_CODE_SUCCESS, "value": 0}, **kw)
 
-    def test_legacy_unload_clears_the_unloaded_bays_hub_bit(self):
-        o = make_oams(use_gen_protocol=False)
-        o.bay_count = 4
-        o.hub_hes_value = [0, 0, 1, 0]
-        o.current_spool = 2
-        o._gen_queue.append(5)
-        self.unload_success(o)
-        self.assertEqual(o.hub_hes_value, [0, 0, 0, 0])
+    def stats(self, o, hub):
+        """A fresh hub reading, as _oams_cmd_stats publishes it."""
+        o.hub_hes_value = list(hub)
+        o._hub_readings += 1
+
+    def test_a_clear_hub_completes_at_once(self):
+        o = self.make(False, [0, 0, 0, 0], current=2)
+        with self.assertLogs(level="INFO") as logs:
+            self.unload_success(o)
+        self.assertTrue(any("unload done; the hub of ams1 Spool 3 reads clear"
+                            in line for line in logs.output), logs.output)
+        self.assertEqual(o.completions, [(S.OAMS_OP_CODE_SUCCESS, None, 5)])
         self.assertIsNone(o.current_spool)
 
-    def test_unknown_bay_clears_the_only_occupied_hub(self):
+    def test_the_success_waits_for_a_fresh_clear_reading(self):
+        o = self.make(False, [0, 0, 1, 0], current=2)
+        self.unload_success(o)
+        self.assertEqual(o.completions, [])          # held
+        self.assertEqual(o.current_spool, 2)
+        self.assertIsNotNone(o.action_status)        # still in progress
+        o.reactor.advance(0.2)
+        self.assertEqual(o.completions, [])
+        self.stats(o, [0, 0, 0, 0])
+        o.reactor.advance(0.1)
+        self.assertEqual(o.completions, [(S.OAMS_OP_CODE_SUCCESS, None, 5)])
+        self.assertIsNone(o.current_spool)
+        self.assertIsNone(o.action_status)
+
+    def test_unknown_bay_checks_the_only_occupied_hub(self):
         # After a restart the driver mirror is empty; the firmware unloads the
         # one bay whose hub reads filament.
-        o = make_oams(use_gen_protocol=True)
-        o.bay_count = 4
-        o.hub_hes_value = [0, 0, 0, 1]
+        o = self.make(True, [0, 0, 0, 1])
         self.unload_success(o, wire_gen=3)
-        self.assertEqual(o.hub_hes_value, [0, 0, 0, 0])
+        self.assertEqual(o.completions, [])
+        self.stats(o, [0, 0, 0, 0])
+        o.reactor.advance(0.1)
+        self.assertEqual(o.completions, [(S.OAMS_OP_CODE_SUCCESS, None, 3)])
 
     def test_other_bays_keep_their_reading(self):
-        # Filament at another bay's hub is real and must still block a load.
-        o = make_oams(use_gen_protocol=False)
-        o.bay_count = 4
-        o.hub_hes_value = [0, 1, 1, 0]
-        o.current_spool = 2
-        o._gen_queue.append(5)
+        # Filament at another bay's hub is real; only the unloaded bay counts.
+        o = self.make(False, [0, 1, 1, 0], current=2)
         self.unload_success(o)
+        self.stats(o, [0, 1, 0, 0])
+        o.reactor.advance(0.1)
+        self.assertEqual(o.completions, [(S.OAMS_OP_CODE_SUCCESS, None, 5)])
         self.assertEqual(o.hub_hes_value, [0, 1, 0, 0])
 
-    def test_ambiguous_unknown_bay_changes_nothing(self):
-        o = make_oams(use_gen_protocol=False)
-        o.bay_count = 4
-        o.hub_hes_value = [1, 0, 1, 0]
-        o._gen_queue.append(5)
+    def test_ambiguous_unknown_bay_completes_as_before(self):
+        o = self.make(False, [1, 0, 1, 0])
         self.unload_success(o)
+        self.assertEqual(o.completions, [(S.OAMS_OP_CODE_SUCCESS, None, 5)])
         self.assertEqual(o.hub_hes_value, [1, 0, 1, 0])
 
+    def test_how_long_it_was_held_is_logged(self):
+        o = self.make(False, [0, 0, 1, 0], current=2)
+        self.unload_success(o)
+        o.reactor.advance(0.3)
+        self.stats(o, [0, 0, 0, 0])
+        with self.assertLogs(level="INFO") as logs:
+            o.reactor.advance(0.1)
+        self.assertTrue(any("unload completion held 0.3" in line
+                            and "ams1 Spool 3: clear" in line
+                            for line in logs.output), logs.output)
+
+    def test_a_hub_that_still_sees_filament_fails_the_unload(self):
+        o = self.make(False, [0, 0, 1, 0], current=2)
+        self.unload_success(o)
+        self.stats(o, [0, 0, 1, 0])                  # fresh, still there
+        o.reactor.advance(o.UNLOAD_HUB_SETTLE_S + 0.2)
+        self.assertEqual(len(o.completions), 1)
+        code, _value, gen = o.completions[0]
+        self.assertEqual((code, gen), (S.OAMS_OP_CODE_ERROR_UNSPECIFIED, 5))
+        self.assertEqual(o.current_spool, 2)          # still loaded
+        reason = o._failure_reason(code, None)
+        self.assertIn("hub sensor still sees the filament of ams1 Spool 3",
+                      reason)
+        self.assertIn("OpenAMS keeps it loaded", reason)
+        self.assertIsNone(o._failure_reason(code, None))   # said once
+
+    def test_no_fresh_reading_by_the_deadline_fails_too(self):
+        o = self.make(True, [0, 0, 1, 0], current=2)
+        self.unload_success(o, wire_gen=7)
+        o.reactor.advance(o.UNLOAD_HUB_SETTLE_S + 0.2)
+        self.assertEqual(o.completions,
+                         [(S.OAMS_OP_CODE_ERROR_UNSPECIFIED, None, 7)])
+        self.assertEqual(o.current_spool, 2)
+
+    def test_reset_drops_a_held_completion(self):
+        o = self.make(False, [0, 0, 1, 0], current=2)
+        self.unload_success(o)
+        o._drop_hub_hold()
+        o.reactor.advance(o.UNLOAD_HUB_SETTLE_S + 0.2)
+        self.assertEqual(o.completions, [])
+        self.assertIsNone(o.action_status)
+
     def test_failed_unload_changes_nothing(self):
-        o = make_oams(use_gen_protocol=False)
-        o.bay_count = 4
-        o.hub_hes_value = [0, 0, 1, 0]
-        o.current_spool = 2
-        o._gen_queue.append(5)
+        o = self.make(False, [0, 0, 1, 0], current=2)
         o.action_status = oams.OAMS_STATUS_UNLOADING
         o._apply_action_status(
             {"action": oams.OAMS_STATUS_UNLOADING,
              "code": S.OAMS_OP_CODE_ERROR_UNSPECIFIED, "value": 0})
         self.assertEqual(o.hub_hes_value, [0, 0, 1, 0])
         self.assertEqual(o.current_spool, 2)
+        self.assertEqual(len(o.completions), 1)
+
+
+class RefusedCalibrationTests(unittest.TestCase):
+    """After a failed operation the unit refuses the next one (op code 1)
+    until its fault is cleared: the calibration's message says what to do,
+    not "firmware error code 1"."""
+
+    def make(self, domain=None):
+        o = make_oams(use_gen_protocol=True)
+        o.name = "oams ams_ht"
+        o.oams_idx = 3
+        o.capabilities = {}
+        o._telemetry = {"domain": domain} if domain is not None else {}
+        o.action_status_code = S.OAMS_OP_CODE_ERROR_UNSPECIFIED
+        o.action_status_value = None
+        return o
+
+    def test_a_latched_fault_is_named_with_the_way_out(self):
+        o = self.make({"motion_fault": 2, "motion_fault_name": "motion_timeout",
+                       "dryer_fault": 0, "system_fault": 0})
+        message = o._ptfe_calibration_error_message(0)
+        self.assertNotIn("firmware error code", message)
+        self.assertIn("Cannot calibrate ams_ht Spool 1: the AMS refused it"
+                      " because motion_timeout is latched", message)
+        self.assertIn("Press Clear errors (OAMSM_CLEAR_ERRORS), or run"
+                      " OAMS_CLEAR_FAULT OAMS=3, then calibrate again", message)
+
+    def test_filament_still_past_the_hub_adds_its_rewind(self):
+        o = self.make({"motion_fault": 2, "motion_fault_name": "motion_timeout",
+                       "dryer_fault": 0, "system_fault": 0})
+        o.bay_count = 4
+        o.hub_hes_value = [1, 0, 0, 0]
+        message = o._ptfe_calibration_error_message(0)
+        self.assertIn("or run OAMS_CLEAR_FAULT OAMS=3, rewind the filament"
+                      " still past its hub with OAMS_UNLOAD_SPOOL OAMS=3, then"
+                      " calibrate again", message)
+
+    def test_without_a_known_fault_it_still_says_what_to_do(self):
+        message = self.make()._ptfe_calibration_error_message(0)
+        self.assertIn("Cannot calibrate ams_ht Spool 1: the AMS refused it.",
+                      message)
+        self.assertIn("Clear errors (OAMSM_CLEAR_ERRORS)", message)
 
 
 class PidCommandTests(unittest.TestCase):

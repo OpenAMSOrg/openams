@@ -312,6 +312,25 @@ class Cancel:
     fps: str = ""
 
 @dataclass(frozen=True)
+class RewindBay:
+    # The user's unit-level unload (OAMS_UNLOAD_SPOOL) of a bay whose hub
+    # sensor sees filament while the lane holds nothing: the unit rewinds it,
+    # and the lane stays unloaded.
+    fps: str = ""
+    unit: Tuple[int, int] = (0, 0)
+
+@dataclass(frozen=True)
+class ResyncLane:
+    # A unit's own fault clear, for its lane: a loaded lane whose hub sensor
+    # reads clear is unloaded (its follower, which may still run, is told to
+    # stop), and a failure the lane recorded against that unit is forgotten.
+    # It never marks a lane loaded (a load that stopped short leaves
+    # "unloaded, hub occupied" on purpose), and leaves alone a lane with an op
+    # in flight or a runout in any phase. Nothing moves.
+    fps: str = ""
+    unit_idx: Optional[int] = None
+
+@dataclass(frozen=True)
 class Calibrate:
     fps: str = ""
     oams_idx: int = 0
@@ -437,7 +456,7 @@ class UnitSessionLost:
 # Unload reads it for a bay a stopped load left out; Calibrate for the
 # filament still in a hub.
 WORLD_ACTIONS = (Load, LoadBay, Unload, Calibrate, Tick, ClearErrors,
-                 FirmwareFaultCleared)
+                 FirmwareFaultCleared, RewindBay, ResyncLane)
 
 
 # ===================================================================== effects
@@ -514,11 +533,12 @@ def initial_system(fps_names):
 def reduce(system, action, world, now):
     """Pure top-level reducer. Returns (new_system, [effects]).
 
-    Contract: every request action (Load, LoadBay, Unload, Calibrate) either
-    starts a firmware op or settles synchronously with a refusal. It never
-    returns an empty effects list while a waiter is pending: a caller blocked
-    in request(...).wait() will always receive a result, either the op
-    completion or an immediate refusal from this function."""
+    Contract: every request action (Load, LoadBay, Unload, Calibrate,
+    RewindBay) either starts a firmware op or settles synchronously with a
+    refusal. It never returns an empty effects list while a waiter is
+    pending: a caller blocked in request(...).wait() will always receive a
+    result, either the op completion or an immediate refusal from this
+    function."""
     # Per-op deadline: authoritative for legacy firmware, a coarse disconnect
     # backstop once the firmware owns liveness (protocol >= 3).
     deadline = (OAMS_DISCONNECT_BACKSTOP if system.fw_owns_liveness
@@ -617,7 +637,8 @@ def reduce(system, action, world, now):
     if fps is None or fps not in system.lanes:
         # An fps that is not None but is not registered: settle request-type
         # actions with a refusal so their waiters are never stranded.
-        if fps is not None and isinstance(action, (Load, LoadBay, Unload, Calibrate)):
+        if fps is not None and isinstance(
+                action, (Load, LoadBay, Unload, Calibrate, RewindBay)):
             return system, [Settle(fps, OpResult(False, None,
                                                  "unknown lane %s" % fps))]
         return system, []
@@ -625,7 +646,7 @@ def reduce(system, action, world, now):
            for physical_lane, record in system.firmware_faults.items()):
         # A firmware fault is latched on this lane or system-wide. Settle
         # request-type actions immediately so their waiters are never stranded.
-        if isinstance(action, (Load, LoadBay, Unload, Calibrate)):
+        if isinstance(action, (Load, LoadBay, Unload, Calibrate, RewindBay)):
             msg = _latched_fault_msg(fps, system.firmware_faults)
             return system, [Settle(fps, OpResult(False, None, msg))]
         return system, []
@@ -1057,6 +1078,41 @@ def _reduce_lane_inner(lane, action, lw, now, fps, deadline):
             op=OP_UNLOADING, runout=RUNOUT_IDLE, pause_origin=None,
             coast_origin=None, reload_target=None, runout_from=None,
             stage="retract")
+
+    if isinstance(action, RewindBay):
+        if op != OP_UNLOADED:
+            return _stage_refused(lane, now), [
+                Settle(fps, OpResult(False, None,
+                        "the lane is not empty; unload it with OPENAMS_UNLOAD"))]
+        if not lw.loaded.get(action.unit):
+            return _stage_refused(lane, now), [
+                Settle(fps, OpResult(False, None,
+                        "its hub sensor no longer sees filament; nothing to"
+                        " unload"))]
+        unit = action.unit
+        return _begin_op(
+            lane, now, fps, deadline,
+            lambda gen: StartUnload(unit, fps, gen),
+            op=OP_UNLOADING, unit=unit, group=None, stage="retract")
+
+    if isinstance(action, ResyncLane):
+        if _in_flight(lane) or lane.runout != RUNOUT_IDLE:
+            return lane, []
+        nl, effects = lane, []
+        if (op == OP_LOADED and lane.unit is not None
+                and not lw.loaded.get(lane.unit, False)):
+            # A runout, a break or a hand pull: the follower may still run,
+            # so it is told to stop, as when any lane leaves its unit.
+            nl = LaneState(op=OP_UNLOADED, since=now, op_gen=lane.op_gen,
+                           uncertain_follower_units=
+                           lane.uncertain_follower_units)
+            if lane.following is not False:
+                effects.append(SetFollower(lane.unit, 0, FOLLOWER_REVERSE,
+                                           fps))
+        if (nl.fault_unit is not None and action.unit_idx is not None
+                and nl.fault_unit[0] == action.unit_idx):
+            nl = replace(nl, fault_unit=None, fault_text=None)
+        return nl, effects
 
     if isinstance(action, Calibrate):
         if (op in (OP_LOADING, OP_UNLOADING, OP_CALIBRATING)

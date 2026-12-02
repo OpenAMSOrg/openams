@@ -838,6 +838,30 @@ class OAMSManager(oams_ext.ManagerHooks):
                 logging.info("OAMS %s: reachable again", name)
                 self._rearm_followers_of_unit(oam.oams_idx)
                 self._queue_light_clears([name])
+                self._note_untracked_filament(name, oam)
+
+    def _note_untracked_filament(self, name, oam):
+        """A unit back after a silence (a power cycle, a restart of its own, a
+        session re-established) with filament past its hub while its lane
+        holds nothing: logged, and nothing else. The lane is not changed (a
+        load that stopped short leaves exactly this, and is rewound from it),
+        and nothing moves; the user's OAMS_UNLOAD_SPOOL rewinds that bay, and
+        Reset reads the lane again from the sensors."""
+        fps = getattr(oam, "fps_name", None)
+        get_state = getattr(getattr(self, "runtime", None), "get_state", None)
+        if fps is None or get_state is None:
+            return
+        lane = get_state().lanes.get(fps)
+        hub = list(getattr(oam, "hub_hes_value", None) or ())
+        bays = [b for b, on in enumerate(hub[:getattr(oam, "bay_count",
+                                                      len(hub))]) if on]
+        if lane is None or lane.op != S.OP_UNLOADED or not bays:
+            return
+        logging.warning("OAMS %s: back with filament past the hub of %s while"
+                        " lane %s holds nothing; OAMS_UNLOAD_SPOOL OAMS=%d"
+                        " rewinds it", name,
+                        ", ".join(oam.spool_label(b) for b in bays), fps,
+                        oam.oams_idx)
 
     # While a relaying firmware reports a unit's link down, the link state is
     # asked for again: first this long after it went down, then twice as long

@@ -236,7 +236,7 @@ the unit's `oams_idx`, except in the four group and spool-link commands and
 | Command | Arguments |
 |---|---|
 | `OAMS_LOAD_SPOOL` | `SPOOL=<bay>` |
-| `OAMS_UNLOAD_SPOOL` | `SPOOL=<bay>` (optional; refused if another bay is loaded) |
+| `OAMS_UNLOAD_SPOOL` | `SPOOL=<bay>` (optional; refused if another bay is loaded). With nothing loaded on the lane, it rewinds the bay whose hub sensor still sees filament (name it with `SPOOL=` when several do); the lane stays unloaded |
 | `OAMS_FOLLOWER` | `ENABLE=<0\|1>`, `DIRECTION=<0\|1>` |
 | `OAMS_CALIBRATE_HUB_HES` | `SPOOL=<bay>` |
 | `OAMS_CALIBRATE_PTFE_LENGTH` | `SPOOL=<bay>`; on a Cortex Bridge AMS (firmware 8 or later) also `MAX_LENGTH=<mm>`, the longest the full-speed feed may go, default 4000 |
@@ -245,7 +245,7 @@ the unit's `oams_idx`, except in the four group and spool-link commands and
 | `OAMS_PID_AUTOTUNE` | none; always answers that autotune is unsupported |
 | `OAMS_DRYER_START` | `TARGET=<C>`, `DURATION=<s>` (default 3600), `HOLD_AFTER=<0\|1>`, `ROTATE=<0\|1>` (1: the AMS turns its spools while it dries; bridge firmware 20, nothing loaded and no print running or paused). Refused while that AMS already dries: stop it first, `VENT=<auto\|unit>` (default `auto`: on Cortex Bridge firmware 11 the bridge asks the AMS to vent as a Bambu printer does, firmware 10 opens them once the moisture stops rising; `unit` leaves them to the AMS, closed) |
 | `OAMS_DRYER_STOP` | none |
-| `OAMS_CLEAR_FAULT` | none: one unit's own latched fault only. `OAMSM_CLEAR_ERRORS` (Clear errors) does this for every unit and re-reads the lanes |
+| `OAMS_CLEAR_FAULT` | none: one unit's latched fault; when nothing runs on that unit, also its error state, and its lane is checked against the sensors (a loaded lane whose hub reads clear is unloaded; a lane is never marked loaded). `OAMSM_CLEAR_ERRORS` (Clear errors) clears every unit and re-reads the lanes |
 | `OAMS_RFID_SCAN` | `BAY=<bay>`: asks a unit that reads its own tags to read that bay ([using](using.md#units-that-read-their-own-tags)); on an OpenAMS 1, re-reads the bay's reader and says what the bay's tag is, and `ASSERT=1` confirms that the one tag in the field is that bay's ([configure](configure.md)) |
 | `OAMSM_RFID_READ` | `OAMS=<index> RFID_CARD=<0\|1>` |
 | `MFRC522_QUERY` | `READER=rfid_a\|rfid_b` (no `OAMS=`) |
