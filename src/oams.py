@@ -2219,6 +2219,9 @@ class OAMS(oams_ext.UnitHooks):
         for key in ("motion_fault", "dryer_fault", "system_fault"):
             data[key + "_name"] = self._controller_fault_name(data[key])
         self._publish_telemetry("domain", data)
+        # A fresh fault reading, for an unload that must tell a fault it
+        # raised from one latched before it started (_motion_fault_now).
+        self._domain_readings = getattr(self, "_domain_readings", 0) + 1
         # H9c: the unit's host-communication watchdog fired and it
         # deconfigured itself; hand off to the reactor thread once. A frame
         # the unit sent before OpenAMS re-established its session is stale.
@@ -2969,6 +2972,9 @@ class OAMS(oams_ext.UnitHooks):
         else:
             cmd = self._require_cmd(self.oams_unload_spool_cmd, "unload command")
             cmd.send([])
+        # What was latched when the unload started: a motion fault latched
+        # after this is the unload's own (_fault_raised_in_unload).
+        self._unload_fault_start = self._motion_fault_now()
         self._track_gen(gen)
         self.action_status_code = None
         self.action_status = OAMS_STATUS_UNLOADING
@@ -3729,6 +3735,9 @@ class OAMS(oams_ext.UnitHooks):
     # refuses the next load until it is cleared. The unload that just
     # succeeded shows the unit moves again, so the host clears it: a moment
     # later, since a unit still settling refuses a clear while it moves.
+    # Only a fault that was already latched when the unload started: one
+    # latched since (a stall the unit reported after it called the unload
+    # done) is the unload's own, and stays latched for the user.
     STALE_MOTION_CLEAR_DELAY_S = 2.0
 
     def _schedule_stale_motion_clear(self):
@@ -3753,6 +3762,23 @@ class OAMS(oams_ext.UnitHooks):
             return self.reactor.NEVER
         name = domain.get("motion_fault_name") or "motion"
         label = self._unit_label()
+        origin = self._motion_fault_origin(domain)
+        if origin != "before":
+            if origin is None:
+                logging.info("OAMS[%s]: %s left latched: no fault reading"
+                             " from before the unload", self.oams_idx, name)
+                return self.reactor.NEVER
+            message = ("%s: %s was raised during the unload that just"
+                       " finished, so it stays latched; check where the"
+                       " filament stopped, then press Clear errors"
+                       " (OAMSM_CLEAR_ERRORS)" % (label, name))
+            logging.warning("OAMS[%s]: %s", self.oams_idx, message)
+            try:
+                self.printer.lookup_object("gcode").respond_info(message)
+            except Exception:
+                logging.exception("OAMS[%s]: could not report the fault",
+                                  self.oams_idx)
+            return self.reactor.NEVER
         try:
             params = self.ams_ht_clear_fault_cmd.send([])
         except Exception:
@@ -4380,6 +4406,73 @@ class OAMS(oams_ext.UnitHooks):
         self._note_rewound("unload")
         self._schedule_stale_motion_clear()
 
+    def _motion_fault_now(self):
+        """(latched motion fault, fault readings so far) from the unit's
+        fault telemetry; the fault is None before the first reading."""
+        domain = (getattr(self, "_telemetry", None) or {}).get("domain") or {}
+        return (domain.get("motion_fault"),
+                getattr(self, "_domain_readings", 0))
+
+    def _motion_fault_origin(self, domain):
+        """Of the motion fault `domain` shows: "before" when it was already
+        latched as the last unload started, "unload" when it was latched
+        since, None when no reading from before that unload tells."""
+        start = getattr(self, "_unload_fault_start", None)
+        if start is None or start[0] is None:
+            return None
+        before = start[0]
+        return ("before" if before and domain.get("motion_fault") == before
+                else "unload")
+
+    def _fault_raised_in_unload(self):
+        """The name of a motion fault the unload in flight raised: a reading
+        since it started shows a fault the last one before it did not. None
+        when nothing new is latched or no reading tells."""
+        start = getattr(self, "_unload_fault_start", None)
+        if start is None or start[0] is None:
+            return None
+        if getattr(self, "_domain_readings", 0) <= start[1]:
+            return None
+        domain = (getattr(self, "_telemetry", None) or {}).get("domain") or {}
+        if not domain.get("motion_fault"):
+            return None
+        if self._motion_fault_origin(domain) != "unload":
+            return None
+        return domain.get("motion_fault_name") or "motion"
+
+    def _unload_reported_done(self):
+        """The unit reported the unload in flight done: the code it completes
+        with. A motion fault the unload raised fails it (a unit can call an
+        unload done when it stopped on a stall, the filament still out);
+        otherwise the hub check decides (_start_hub_check)."""
+        bay = self._unload_bay()
+        raised = self._fault_raised_in_unload()
+        if raised is not None:
+            self._fail_unload_on_fault(bay, raised)
+            return OAMS_OP_CODE_ERROR_UNSPECIFIED
+        if not self._start_hub_check(bay):
+            self._unloaded()
+        return OAMS_OP_CODE_SUCCESS
+
+    def _fail_unload_on_fault(self, bay, name):
+        """An unload the unit reported done that raised `name`: it fails,
+        and the spool stays loaded."""
+        label = (self.spool_label(bay) if bay is not None
+                 else "the spool")
+        if self._hub_sees(bay):
+            what = ("it raised %s during it and its hub sensor still sees the"
+                    " filament of %s, so OpenAMS keeps it loaded"
+                    % (name, label))
+        else:
+            what = ("it raised %s during it, so OpenAMS keeps %s loaded"
+                    % (name, label))
+        self._completion_reason = (
+            "the AMS reported the unload done, but %s. Check where the"
+            " filament stopped, press Clear errors (OAMSM_CLEAR_ERRORS), then"
+            " unload again if it is still out" % what)
+        logging.warning("OAMS[%s]: unload of %s reported done with %s raised"
+                        " during it; kept loaded", self.oams_idx, label, name)
+
     def _complete(self, code, value, gen):
         """Hand the completion to the store, unless a hub check holds it."""
         hold = self.__dict__.pop("_hub_hold_new", None)
@@ -4417,8 +4510,13 @@ class OAMS(oams_ext.UnitHooks):
                      self.reactor.monotonic() - hold["since"],
                      self.spool_label(hold["bay"]),
                      "clear" if clear else "still seeing filament")
-        if clear:
+        raised = self._fault_raised_in_unload()
+        if clear and raised is None:
             self._unloaded()
+        elif raised is not None:
+            code = OAMS_OP_CODE_ERROR_UNSPECIFIED
+            self.action_status_code = code
+            self._fail_unload_on_fault(hold["bay"], raised)
         else:
             label = self.spool_label(hold["bay"])
             code = OAMS_OP_CODE_ERROR_UNSPECIFIED
@@ -4493,8 +4591,7 @@ class OAMS(oams_ext.UnitHooks):
                 self._note_arrival_distance(self._pending_bay,
                                             params.get("value"))
             elif action == self.status_unloading and code == OAMS_OP_CODE_SUCCESS:
-                if not self._start_hub_check(self._unload_bay()):
-                    self._unloaded()
+                self.action_status_code = self._unload_reported_done()
         else:
             # Follower/coast/stop notifications and anything unrecognized are
             # NOT op completions: dispatching them would falsely complete (or
@@ -4757,8 +4854,8 @@ class OAMS(oams_ext.UnitHooks):
                 self.current_spool = self._pending_bay
             elif (action == self.status_unloading
                   and code == OAMS_OP_CODE_SUCCESS):
-                if not self._start_hub_check(self._unload_bay()):
-                    self._unloaded()
+                code = self._unload_reported_done()
+                self.action_status_code = code
             self._active_action = None
             self._active_gen = None
             # Publish the completion sentinel last.

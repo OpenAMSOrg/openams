@@ -493,6 +493,128 @@ class UnloadHubCheckTests(unittest.TestCase):
         self.assertEqual(len(o.completions), 1)
 
 
+class UnloadFaultTests(unittest.TestCase):
+    """A motion fault the unload raised fails it, even when the unit reports
+    it done; only a fault latched before the unload started counts as old.
+    voron350, 2026-12-01: an AMS HT unload with the extruder hot and holding
+    the filament pulled back about 29 mm and stalled. The unit stopped, the
+    unload was reported done with its hub still seeing the filament, and the
+    motor_drive_fault it had raised was then cleared as a stale one."""
+
+    DRIVE = {"motion_fault": 12, "motion_fault_name": "motor_drive_fault",
+             "dryer_fault": 0, "system_fault": 0}
+    TIMEOUT = {"motion_fault": 10, "motion_fault_name": "motion_timeout",
+               "dryer_fault": 0, "system_fault": 0}
+    NONE = {"motion_fault": 0, "motion_fault_name": "none",
+            "dryer_fault": 0, "system_fault": 0}
+
+    def make(self, hub, domain, wide=False):
+        o = make_oams(use_gen_protocol=wide)
+        o._use_wide_gen_protocol = wide
+        o.oams_unload_spool4_cmd = FakeCmd()
+        o._active_action = None
+        o._active_gen = None
+        o.reactor = _HubReactor()
+        o.name = "oams ams_ht"
+        o.oams_idx = 3
+        o.bay_count = 1
+        o.hub_hes_value = list(hub)
+        o.current_spool = 0
+        o._hub_readings = 0
+        o._telemetry = {}
+        o._domain_readings = 0
+        if domain is not None:
+            self.reading(o, domain)
+        o.start_unload_spool(gen=5)
+        return o
+
+    def reading(self, o, domain):
+        """A fresh fault reading, as _domain_status_received publishes it."""
+        o._telemetry = dict(o._telemetry, domain=dict(domain))
+        o._domain_readings += 1
+
+    def done(self, o, wide=False):
+        o._apply_action_status(
+            {"action": oams.OAMS_STATUS_UNLOADING,
+             "code": S.OAMS_OP_CODE_SUCCESS, "value": 0},
+            wire_gen=5 if wide else None)
+
+    def test_the_voron_unload_fails_with_the_fault_it_raised(self):
+        # Hub still present, motor_drive_fault latched during the unload.
+        for wide in (False, True):
+            o = self.make([1], self.NONE, wide)
+            self.reading(o, self.DRIVE)
+            self.done(o, wide)
+            self.assertEqual(o.completions,
+                             [(S.OAMS_OP_CODE_ERROR_UNSPECIFIED, None, 5)],
+                             wide)
+            self.assertEqual(o.current_spool, 0, wide)     # still loaded
+            reason = o._failure_reason(S.OAMS_OP_CODE_ERROR_UNSPECIFIED, None)
+            self.assertIn("the AMS reported the unload done, but it raised"
+                          " motor_drive_fault during it and its hub sensor"
+                          " still sees the filament of ams_ht Spool 1, so"
+                          " OpenAMS keeps it loaded", reason)
+            self.assertIn("press Clear errors (OAMSM_CLEAR_ERRORS)", reason)
+            self.assertEqual(o.reactor.timers, [], wide)   # no hold, no clear
+
+    def test_a_raised_fault_fails_it_with_the_hub_clear_too(self):
+        o = self.make([0], self.NONE)
+        self.reading(o, self.DRIVE)
+        self.done(o)
+        self.assertEqual(o.completions,
+                         [(S.OAMS_OP_CODE_ERROR_UNSPECIFIED, None, 5)])
+        self.assertEqual(o.current_spool, 0)
+        reason = o._failure_reason(S.OAMS_OP_CODE_ERROR_UNSPECIFIED, None)
+        self.assertIn("it raised motor_drive_fault during it, so OpenAMS keeps"
+                      " ams_ht Spool 1 loaded", reason)
+
+    def test_a_fault_seen_during_the_hub_hold_fails_it(self):
+        o = self.make([1], self.NONE)
+        self.done(o)
+        self.assertEqual(o.completions, [])                 # held for the hub
+        self.reading(o, self.DRIVE)
+        o.hub_hes_value = [0]
+        o._hub_readings += 1
+        o.reactor.advance(0.2)
+        self.assertEqual(o.completions,
+                         [(S.OAMS_OP_CODE_ERROR_UNSPECIFIED, None, 5)])
+        self.assertEqual(o.current_spool, 0)
+        self.assertIn("raised motor_drive_fault during it",
+                      o._failure_reason(S.OAMS_OP_CODE_ERROR_UNSPECIFIED, None))
+
+    def test_a_fault_latched_before_the_unload_does_not_fail_it(self):
+        o = self.make([0], self.TIMEOUT)
+        self.reading(o, self.TIMEOUT)                       # still the old one
+        self.done(o)
+        self.assertEqual(o.completions, [(S.OAMS_OP_CODE_SUCCESS, None, 5)])
+        self.assertIsNone(o.current_spool)
+
+    def test_a_different_fault_than_the_old_one_fails_it(self):
+        o = self.make([0], self.TIMEOUT)
+        self.reading(o, self.DRIVE)
+        self.done(o)
+        self.assertEqual(o.completions,
+                         [(S.OAMS_OP_CODE_ERROR_UNSPECIFIED, None, 5)])
+
+    def test_no_reading_since_the_start_or_before_it_decides_nothing(self):
+        # No reading since the start: the reading from before still shows.
+        o = self.make([0], self.NONE)
+        self.done(o)
+        self.assertEqual(o.completions, [(S.OAMS_OP_CODE_SUCCESS, None, 5)])
+        # No reading before the start (the unit just connected): a fault
+        # read now may be old or new, so it fails nothing.
+        o = self.make([0], None)
+        self.reading(o, self.DRIVE)
+        self.done(o)
+        self.assertEqual(o.completions, [(S.OAMS_OP_CODE_SUCCESS, None, 5)])
+
+    def test_the_start_records_what_was_latched(self):
+        o = self.make([0], self.TIMEOUT)
+        self.assertEqual(o._unload_fault_start, (10, 1))
+        o = self.make([0], None)
+        self.assertEqual(o._unload_fault_start, (None, 0))
+
+
 class RefusedCalibrationTests(unittest.TestCase):
     """After a failed operation the unit refuses the next one (op code 1)
     until its fault is cleared: the calibration's message says what to do,

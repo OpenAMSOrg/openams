@@ -615,8 +615,15 @@ class FaultClearTests(unittest.TestCase):
                       "dryer_fault": 0, "dryer_fault_name": "none",
                       "system_fault": 0, "system_fault_name": "none"}
 
-    def stale_clear(self, driver, domain):
-        """Run the clear scheduled by an unload that succeeded."""
+    STALE = object()
+
+    def stale_clear(self, driver, domain, before=STALE):
+        """Run the clear scheduled by an unload that succeeded. `before`: the
+        motion fault latched when that unload started (by default the one
+        `domain` shows: a stale fault)."""
+        if before is self.STALE:
+            before = domain.get("motion_fault")
+        driver._unload_fault_start = (before, 1)
         driver._telemetry["domain"] = dict(domain)
         driver._schedule_stale_motion_clear()
         (timer,) = driver.reactor.timers
@@ -634,6 +641,39 @@ class FaultClearTests(unittest.TestCase):
         self.assertEqual(driver.console, [
             "ams2 (AMS 2 Pro): cleared the motion_timeout fault left by an"
             " earlier failure; the unload that just finished worked"])
+
+    def test_a_fault_the_unload_raised_is_never_cleared(self):
+        # voron350, 2026-12-01: nothing was latched when the unload started;
+        # the motor_drive_fault it raised was cleared "as left by an earlier
+        # failure". It stays latched, and the console says where it came from.
+        driver = self.driver()
+        domain = dict(self.MOTION_TIMEOUT, motion_fault=12,
+                      motion_fault_name="motor_drive_fault")
+        self.assertEqual(self.stale_clear(driver, domain, before=0), [])
+        self.assertEqual(driver.console, [
+            "ams2 (AMS 2 Pro): motor_drive_fault was raised during the unload"
+            " that just finished, so it stays latched; check where the"
+            " filament stopped, then press Clear errors (OAMSM_CLEAR_ERRORS)"])
+
+    def test_a_new_fault_over_an_old_one_is_not_cleared(self):
+        driver = self.driver()
+        domain = dict(self.MOTION_TIMEOUT, motion_fault=12,
+                      motion_fault_name="motor_drive_fault")
+        self.assertEqual(self.stale_clear(driver, domain, before=1), [])
+        self.assertIn("was raised during the unload", driver.console[0])
+
+    def test_no_reading_from_before_the_unload_clears_nothing(self):
+        driver = self.driver()
+        self.assertEqual(
+            self.stale_clear(driver, self.MOTION_TIMEOUT, before=None), [])
+        self.assertEqual(driver.console, [])
+        driver = self.driver()
+        driver.__dict__.pop("_unload_fault_start", None)
+        driver._telemetry["domain"] = dict(self.MOTION_TIMEOUT)
+        driver._schedule_stale_motion_clear()
+        (timer,) = driver.reactor.timers
+        timer["callback"](timer["waketime"])
+        self.assertEqual(driver.ams_ht_clear_fault_cmd.sent, [])
 
     def test_an_unload_completion_schedules_the_clear(self):
         # The driver's own completion path, the old and the v4 protocol.
