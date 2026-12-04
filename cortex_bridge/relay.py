@@ -15,6 +15,22 @@ It also:
   because it is the only process allowed to hold the bridge's port. It
   refuses up front a package that is not newer than the running version, and
   every result carries plain-language text (``cortex_bridge.update_messages``);
+- shares one lock per bridge with `cortex-bridge.py update`
+  (``cortex_bridge.unit_lock``): it holds it while it installs, and keeps off
+  the bridge's port while the command holds it;
+- installs the bundled firmware when the bridge's update receiver appears
+  without being asked for (bridge 60 offers it by itself when it cannot run
+  or no host answers it), after 3 s and only with the lock free, remembering
+  what the boot refused (``cortex_bridge.rescue``);
+- says something on every new connection (one support request), so bridge 60
+  never takes a quiet relay for a dead host;
+- ends a session the bridge has left while its port stays open and connects
+  again. What catches it is the DTR check (another program lowered DTR on
+  the port) and the repeated roster (it lowered and raised DTR, so the
+  bridge started a new session by itself). A third rule acts only when
+  something asks the bridge (support snapshots and busy questions come on
+  demand): none of three such requests over 10 s answered, nothing else
+  received, and no print running;
 - logs to a bounded JSONL support log that never contains serial data.
 
 Run it from the OpenAMS checkout:  python3 -m cortex_bridge.relay --help
@@ -24,14 +40,19 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
 import select
 import signal
 import socket
+import struct
 import sys
+import termios
+import threading
 import time
 
 if __package__ in (None, ""):
@@ -48,18 +69,47 @@ from cortex_bridge.cortexd import (  # noqa: E402
     VERSION as RUNTIME_MUX_VERSION,
 )
 from cortex_bridge import ams_update  # noqa: E402
+from cortex_bridge import updater as bridge_updater  # noqa: E402
 from cortex_bridge import bridge_info, bridge_snapshot  # noqa: E402
 from cortex_bridge import code_version  # noqa: E402
 from cortex_bridge import kit as kit_protocol  # noqa: E402
 from cortex_bridge import ams_reset  # noqa: E402
+from cortex_bridge import firmware as bridge_firmware  # noqa: E402
+from cortex_bridge import rescue  # noqa: E402
+from cortex_bridge import unit_lock  # noqa: E402
 from cortex_bridge import update_messages  # noqa: E402
-from cortex_bridge.support_log import GatewaySupportLog  # noqa: E402
+from cortex_bridge.support_log import (  # noqa: E402
+    GatewaySupportLog, SupportLogError)
 
 DAEMON_VERSION = 2
 BRIDGE_VID = 0x1A86
 BRIDGE_PID = 0xFE11
 BRIDGE_SERIAL_PATTERN = "CB*"
 UPDATE_RECEIVER_PID = 0xFE10
+RECEIVER_IDENTITY = ("SiForge", "Cortex Updater")
+# An update receiver of this relay's bridge that it did not ask for is left
+# alone this long (an interactive update may be about to claim it), and one
+# that appears within OWN_UPDATE_GRACE_S of the relay's own install is that
+# install's (the customer is told to run it again).
+RESCUE_GRACE_S = 3.0
+OWN_UPDATE_GRACE_S = 60.0
+LOCK_CHECK_INTERVAL = 0.5
+LOCK_WAIT_S = 5.0
+# A roster the bridge repeats unchanged, at least one unit online, this long
+# after the relay first spoke on the connection: the bridge started a new USB
+# session by itself (see Relay.accept_roster).
+RESTART_MARGIN_S = 3.0
+# A bridge that answers none of SILENT_REQUESTS support or busy requests in a
+# row, spread over SILENT_SPAN_S, and sends nothing else meanwhile has left
+# the session, unless a print is printing or paused (asked of Moonraker off
+# the session loop, at most once every PRINT_RECHECK_S, each answer within
+# PRINT_QUERY_TIMEOUT_S). A healthy bridge freezes for up to about 0.36 s
+# (twice in a row at worst) while its boot answers an identity request.
+SILENT_REQUESTS = 3
+SILENT_SPAN_S = 10.0
+MOONRAKER_URL = "http://127.0.0.1:7125"
+PRINT_QUERY_TIMEOUT_S = 1.0
+PRINT_RECHECK_S = 1.0
 
 DEFAULT_PTY_DIR = "/dev/oams"
 DEFAULT_RUN_DIR = "/run/cortex-bridge"
@@ -94,6 +144,35 @@ MAX_PACKAGE_SIZE = 1024 * 1024
 IMAGE_BY_MANUFACTURER = {"SiForge": "production", "OpenAMS": "lab"}
 
 
+
+class SafeSupportLog:
+    """The relay's support log, which can never stop the relay. A line the
+    log refuses (outside its schema) or cannot write (disk) is dropped, and
+    the first refusal of each event is printed to stderr, so it still shows
+    in the journal. The core's reports go through it too. On 2026-12-03 an
+    event missing from the schema made every Klipper restart end the relay;
+    the schema scan in test_cortex_bridge_pty_output catches the static
+    cases before a release, this catches the rest."""
+
+    def __init__(self, log):
+        self._log = log
+        self._refused = set()
+
+    def record(self, event_name: str, **fields) -> None:
+        try:
+            self._log.record(event_name, **fields)
+        except (SupportLogError, OSError) as exc:
+            if event_name not in self._refused:
+                self._refused.add(event_name)
+                print("cortex-bridge relay: support-log line %r dropped: %s"
+                      % (event_name, exc), file=sys.stderr, flush=True)
+
+    def close(self) -> None:
+        self._log.close()
+
+    def __getattr__(self, name):
+        return getattr(self._log, name)
+
 class RelayError(RuntimeError):
     """A recoverable condition: log it, wait and try again."""
 
@@ -102,8 +181,19 @@ class RelayError(RuntimeError):
         self.reason = reason
 
 
-class RelayStop(Exception):
-    """The service manager asked the relay to stop."""
+class SessionLost(RelayError):
+    """The bridge left the session while its port is still open: the relay
+    ends the session and connects again."""
+
+
+class RelayStop(BaseException):
+    """The service manager asked the relay to stop.
+
+    Raised by the SIGTERM handler wherever the relay happens to be. A
+    BaseException, so that no ``except Exception`` on the way (the runtime
+    transport turns every Exception into a ProtocolError, which the relay
+    takes for a broken session and retries) can swallow the stop; cleanup
+    lives in ``finally`` blocks, which still run."""
 
 
 def _request_stop(_signum, _frame) -> None:
@@ -167,54 +257,116 @@ def find_bridge(list_ports, *, vid: int = BRIDGE_VID, pid: int = BRIDGE_PID,
             "several-bridges",
             "%d Cortex Bridges are connected; give each relay one with "
             "--serial" % len(running))
+    # A relay given its own serial pattern speaks only of its own bridge: an
+    # update receiver counts when its ten digits can match the pattern, and
+    # a fault device, whose serial is its fault code, cannot be told apart.
+    pinned = serial_pattern not in (None, "", BRIDGE_SERIAL_PATTERN)
+    fault = None
     for port in ports:
         if port["pid"] != UPDATE_RECEIVER_PID:
             continue
-        if port["product"].endswith("Fault"):
-            raise RelayError(
-                "bridge-fault",
-                "the bridge reports a fault (%s); see the troubleshooting "
-                "guide" % (port["serial"] or "no code"))
         if port["product"].endswith("Updater"):
-            raise RelayError(
-                "bridge-in-update-mode",
-                "the bridge is waiting for firmware; run "
-                "`cortex-bridge.py update` to finish the update")
+            if not pinned or rescue.receiver_matches(serial_pattern,
+                                                     port["serial"]):
+                raise RelayError(
+                    "bridge-in-update-mode",
+                    "the bridge is waiting for firmware; run "
+                    "`cortex-bridge.py update` to finish the update")
+        elif port["product"].endswith("Fault") and fault is None:
+            fault = port
+    if fault is not None and not pinned:
+        raise RelayError(
+            "bridge-fault",
+            "the bridge reports a fault (%s); see the troubleshooting "
+            "guide" % (fault["serial"] or "no code"))
+    if fault is not None:
+        raise RelayError(
+            "no-bridge",
+            "no Cortex Bridge matching %s is connected; a bridge reporting "
+            "fault %s is attached, which may be this one"
+            % (serial_pattern, fault["serial"] or "(no code)"))
     raise RelayError("no-bridge", "no Cortex Bridge is connected over USB")
 
 
-def _keep_input_on_open(serial_class):
-    """Return `serial_class` without the input flush at the end of open().
+def _without_blocking(serial_class, error_class=OSError):
+    """``serial_class`` (pyserial's POSIX Serial, 3.4 or 3.5) whose write()
+    and close() never wait for a bridge that takes no data. A bridge stops
+    taking data while DTR is low.
 
-    Opening the port raises DTR, which is how the bridge knows the relay has
-    claimed it, and the bridge answers at once with its roster. pyserial's
-    POSIX open() raises DTR first and flushes input afterwards, which could
-    discard that first message. Nothing stale can be queued: cdc_acm stops
-    reading while the tty is closed.
-    """
-    if not hasattr(serial_class, "_reset_input_buffer"):
+    write(): one attempt while write_timeout is 0, as the session sets it,
+    returning 0 when the port takes nothing now. pyserial itself repeats
+    such a write for as long as the tty answers "try again later" (EAGAIN),
+    without waiting and without end: once the USB driver's write buffers
+    were full, the relay would spin inside that one call. (Defensive: the
+    live capture of 2026-12-03 showed the relay idle in select, not
+    spinning.) What was not written stays in the transport, whose output
+    limit ends the session if the bridge never takes it.
+
+    close(): unsent output is discarded first (TCOFLUSH, which makes
+    cdc-acm cancel its pending writes). The kernel's close of a tty waits
+    until the driver has sent what is queued, up to 30 s on cdc-acm, and a
+    bridge that refuses data never takes it: the live capture showed the
+    relay's stop blocked right there, in os.close of the bridge's port.
+
+    Any other ``serial_class`` (a test double) is returned as it is."""
+    if not hasattr(serial_class, "_reconfigure_port"):
         return serial_class
 
-    class KeepInputOnOpen(serial_class):
-        _opening = False
-
-        def open(self):
-            self._opening = True
+    class WithoutBlocking(serial_class):
+        def write(self, data):
+            if getattr(self, "_write_timeout", None) != 0:
+                return super().write(data)
+            if not self.is_open or self.fd is None:
+                raise error_class("the port is not open")
             try:
-                super().open()
-            finally:
-                self._opening = False
+                return os.write(self.fd, bytes(data))
+            except (BlockingIOError, InterruptedError):
+                return 0
+            except OSError as error:
+                raise error_class("write failed: %s" % error) from error
 
-        def _reset_input_buffer(self):
-            if not self._opening:
-                super()._reset_input_buffer()
+        def close(self):
+            if self.is_open and self.fd is not None:
+                try:
+                    self.reset_output_buffer()
+                except Exception:  # noqa: BLE001 - close it regardless
+                    pass
+            super().close()
 
-    return KeepInputOnOpen
+    return WithoutBlocking
 
 
 def open_bridge_port(serial_module, device: str):
-    return _keep_input_on_open(serial_module.Serial)(
+    """The bridge's port, raw from the moment it is open
+    (``updater.raw_first``): a cooked tty would echo the roster the bridge
+    sends as DTR rises back to it and turn its 0x04 into a line end. What
+    came in before raw mode is discarded; the bridge announces its roster
+    again every second until the host speaks. Its writes and its close
+    never wait for the bridge (``_without_blocking``)."""
+    error_class = getattr(serial_module, "SerialException", OSError)
+    return _without_blocking(bridge_updater.raw_first(
+        serial_module.Serial, error_class, flush=True), error_class)(
         device, 115200, timeout=0.25, write_timeout=5, exclusive=True)
+
+
+def port_dtr(port):
+    """DTR on the bridge's port as the kernel keeps it: True, False, or None
+    when the port cannot say (a pty, a socket or another test double, a
+    port that is gone).
+
+    DTR belongs to the tty, not to one open handle: another program that
+    opens the port and lowers DTR lowers it under the relay too. So it is
+    read back from the tty (TIOCMGET), never from pyserial's own record of
+    what it last set."""
+    try:
+        raw = fcntl.ioctl(port.fileno(), termios.TIOCMGET,
+                          struct.pack("i", 0))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+    return bool(struct.unpack("i", raw)[0] & termios.TIOCM_DTR)
+
+
+ROSTER_RESYNC_S = 5.0
 
 
 def wait_for_roster(port, *, clock=time.monotonic,
@@ -222,27 +374,46 @@ def wait_for_roster(port, *, clock=time.monotonic,
     """Read the four-byte header of the bridge's first roster message.
 
     Nothing is written: the bridge announces its roster as soon as the port
-    is claimed.
+    is claimed, and again every second until the host speaks. Bytes that are
+    not a roster header (a header mangled before the port was raw) are
+    noise: they are dropped one at a time until a roster header comes, for
+    up to ROSTER_RESYNC_S after the first of them. A well-formed roster
+    header of a newer protocol version is a newer firmware.
     """
     deadline = clock() + timeout
-    prefix = bytearray()
-    while len(prefix) < 4:
-        if clock() >= deadline:
-            raise RelayError("no-roster",
-                             "the bridge did not announce its AMS units")
-        chunk = port.read(4 - len(prefix))
-        if chunk:
-            prefix.extend(chunk)
-        elif getattr(port, "timeout", None) is None:
-            raise RelayError("disconnected", "the bridge disconnected")
-    if prefix[0] != RUNTIME_MUX_VERSION or \
-            prefix[1] != MessageType.ROSTER or \
-            int.from_bytes(prefix[2:4], "big") > ROSTER_PAYLOAD_SIZE:
-        raise RelayError(
-            "unsupported-firmware",
-            "the bridge did not start with a unit roster; its firmware may "
-            "be newer than this OpenAMS (update OpenAMS)")
-    return bytes(prefix)
+    noise_until = None
+    window = bytearray()
+    while True:
+        while len(window) < 4:
+            now = clock()
+            if noise_until is not None and now >= noise_until:
+                raise RelayError(
+                    "unsupported-firmware",
+                    "the bridge did not start with a unit roster; its "
+                    "firmware may be newer than this OpenAMS (update "
+                    "OpenAMS)")
+            if now >= deadline:
+                raise RelayError("no-roster",
+                                 "the bridge did not announce its AMS units")
+            chunk = port.read(4 - len(window))
+            if chunk:
+                window.extend(chunk)
+            elif getattr(port, "timeout", None) is None:
+                raise RelayError("disconnected", "the bridge disconnected")
+        version, kind = window[0], window[1]
+        length = int.from_bytes(window[2:4], "big")
+        if kind == MessageType.ROSTER and length <= ROSTER_PAYLOAD_SIZE:
+            if version == RUNTIME_MUX_VERSION:
+                return bytes(window)
+            if version > RUNTIME_MUX_VERSION:
+                raise RelayError(
+                    "unsupported-firmware",
+                    "the bridge speaks runtime protocol %d, newer than this "
+                    "OpenAMS (%d): update OpenAMS"
+                    % (version, RUNTIME_MUX_VERSION))
+        if noise_until is None:
+            noise_until = clock() + ROSTER_RESYNC_S
+        del window[0]
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +445,9 @@ class StatusFile:
             "code": None,
             # An AMS firmware update or listen session is running.
             "ams_update": False,
+            # The bundled firmware installed on an update receiver nobody
+            # asked for (bridge 60 rescue): state, receiver, version, message.
+            "rescue": None,
         }
 
     def set(self, **fields) -> None:
@@ -394,6 +568,32 @@ def send_line(connection, payload: dict) -> None:
 # The relay
 # ---------------------------------------------------------------------------
 
+class PrintCheck:
+    """One question to Moonraker beside the session loop, so a slow or
+    hanging answer never delays the loop's lock and DTR checks. ``answer``
+    is "printing", "idle" or "unknown" once ``done`` is set.
+
+    Moonraker is asked at the fixed address MOONRAKER_URL (127.0.0.1:7125,
+    the CLI's default; the relay reads no configuration that names it). On
+    an install where Moonraker listens elsewhere the answer is always
+    "unknown", so the silent rule never ends a session there: the safe
+    direction. DTR and the repeated roster still do."""
+
+    def __init__(self, ask):
+        self.answer = "unknown"
+        self.done = threading.Event()
+        threading.Thread(target=self._run, args=(ask,), daemon=True,
+                         name="cortex-bridge-print-check").start()
+
+    def _run(self, ask) -> None:
+        try:
+            self.answer = ask()
+        except Exception:  # noqa: BLE001 - not known, then
+            self.answer = "unknown"
+        finally:
+            self.done.set()
+
+
 class UpdateRequested(Exception):
     """A checked package is ready to install: leave the session first."""
 
@@ -416,7 +616,8 @@ class Relay:
         self.status = StatusFile(run_dir / STATUS_FILE if run_dir else None)
         self.control = ControlServer(run_dir / CONTROL_SOCKET
                                      if run_dir else None)
-        self.log = GatewaySupportLog(Path(args.log_file).expanduser())
+        self.log = SafeSupportLog(
+            GatewaySupportLog(Path(args.log_file).expanduser()))
         self.core = None
         self.started = time.monotonic()
         self.ready_sent = False
@@ -427,6 +628,20 @@ class Relay:
         self.snapshot_query = None
         self.snapshot_waiters = []
         self.snapshot_sent_at = None
+        # When the last snapshot request and the last busy-probe request went
+        # out, with how many bridge messages the session had received then;
+        # the unanswered requests in a row while nothing at all came from
+        # the bridge (``note_unanswered``), and the question to Moonraker
+        # whether a print runs (PrintCheck) with when it was last asked.
+        self.snapshot_request = None
+        self.busy_request = None
+        self.silence = None
+        self.print_check = None
+        self.print_asked_at = None
+        # When the relay first spoke on this connection, and whether the
+        # bridge has since started a new USB session by itself.
+        self.spoke_at = None
+        self.bridge_restarted = False
         self.ams = None              # the running AMS firmware update
         # A fresh "is the bridge busy?" question (bridge_info.BusyProbe), the
         # control connections waiting for it, and when an identity request
@@ -456,6 +671,107 @@ class Relay:
         # "answer" (taken or refused) or "done" (every AMS forgotten).
         self.reset_pending = False
         self.reset_waiters = []
+        # One lock per bridge, shared with `cortex-bridge.py update`
+        # (cortex_bridge.unit_lock), by canonical unit ID; the unit this
+        # relay last served; the bridge 60 rescue: when each receiver was
+        # first seen, the refusals already logged, until when a receiver is
+        # this relay's own install's, what installs and which package.
+        self.locks = {}
+        # (unit ID, serial) while the relay keeps off a bridge an update
+        # holds: logged once when it starts and once when it ends.
+        self.yielding = None
+        self.state_directory = rescue.state_dir()
+        self.served_key = rescue.load_served(self.state_directory,
+                                             args.serial or "")
+        # When this process last served (or noted) that unit, monotonic.
+        self.served_noted = time.monotonic() if self.served_key else None
+        self.rescue_memory = rescue.default_memory()
+        self.rescue_seen = {}
+        self.rescue_skipped = set()
+        self.own_update_until = 0.0
+        self.install_firmware = None
+        self.rescue_package = bridge_firmware.latest_bundled
+        # The bridge's port while a session holds it (``release_port``).
+        self.open_port = None
+
+    # -- the unit lock ------------------------------------------------------
+
+    def lock_for(self, key):
+        lock = self.locks.get(key)
+        if lock is None:
+            lock = self.locks[key] = unit_lock.UnitLock(key)
+        return lock
+
+    def held_elsewhere(self, bridge) -> bool:
+        """Whether another process (`cortex-bridge.py update`) holds the
+        lock of ``bridge`` (a find_bridge dict)."""
+        serial = (bridge or {}).get("serial")
+        key = unit_lock.unit_key(serial)
+        held = self.lock_for(key).held_elsewhere()
+        self.track_yield(key, serial, held)
+        return held
+
+    def track_yield(self, key, serial, held: bool) -> None:
+        """Log when the relay starts keeping off a bridge an update holds
+        (with the holder's process ID when /proc/locks tells it) and when
+        that ends: once each, not at every look."""
+        unit = _log_unit(serial or key)
+        if held and self.yielding is None:
+            pid = unit_lock.holder_pid(self.lock_for(key).path)
+            self.yielding = (key, unit)
+            self.log.record("update_yield", result="started", reason="held",
+                            unit=unit, holder_pid=int(pid or 0))
+            print("cortex-bridge: an update%s holds bridge %s; the relay "
+                  "keeps off it until it has finished"
+                  % (" (process %d)" % pid if pid else "", unit),
+                  file=sys.stderr, flush=True)
+        elif not held and self.yielding is not None and \
+                self.yielding[0] == key:
+            unit = self.yielding[1]
+            self.yielding = None
+            self.log.record("update_yield", result="ended", reason="released",
+                            unit=unit, holder_pid=0)
+            print("cortex-bridge: the update let go of bridge %s" % unit,
+                  file=sys.stderr, flush=True)
+
+    def check_yield(self) -> None:
+        """Between sessions: the end of a yield whose bridge is not on USB
+        (or not looked at otherwise) is noticed too."""
+        if self.yielding is not None:
+            key, unit = self.yielding
+            self.track_yield(key, unit,
+                             self.lock_for(key).held_elsewhere())
+
+    def note_served(self, key) -> None:
+        """This relay serves unit ``key`` now: kept on disk with the time,
+        so a relay restarted while its bridge cannot reach USB still knows
+        whose receiver it may install on, and a bridge replaced long ago
+        stops counting (rescue.SERVED_EXPIRY_S)."""
+        if key is None:
+            return
+        self.served_key = key
+        self.served_noted = time.monotonic()
+        rescue.save_served(self.state_directory, self.args.serial or "", key)
+
+    def current_served(self):
+        """The unit this relay acts for: the file's entry (so an expired
+        one, or one `cortex-bridge.py forget-refusals --served` removed,
+        stops counting while the relay runs), else what this process served
+        within rescue.SERVED_EXPIRY_S."""
+        if rescue.served_exists(self.state_directory):
+            self.served_key = rescue.load_served(self.state_directory,
+                                                 self.args.serial or "")
+        elif self.served_noted is None or time.monotonic() - \
+                self.served_noted >= rescue.SERVED_EXPIRY_S:
+            self.served_key = None
+        return self.served_key
+
+    @staticmethod
+    def standing_off() -> RelayError:
+        return RelayError(
+            "update-holds-bridge",
+            "a firmware update (cortex-bridge.py update) holds the bridge; "
+            "the relay keeps off its port until it has finished")
 
     # -- lifecycle --------------------------------------------------------
 
@@ -522,16 +838,35 @@ class Relay:
                 # Outside the handlers: a control request that arrives while
                 # waiting must reach the update path, not escape the loop.
                 try:
+                    self.check_yield()
+                    self.check_rescue()
+                except (OSError, ValueError) as exc:
+                    print("cortex-bridge: rescue check failed: %s" % exc,
+                          file=sys.stderr, flush=True)
+                try:
                     self.idle(RETRY_INTERVAL)
                 except UpdateRequested as request:
                     self.update(request.connection, request.prepared)
         finally:
+            self.release_port()
             self.status.set(state="stopped", detail="relay stopped",
                             units=[])
             self.core.close()
             self.control.close()
             self.log.record("service_stop")
             self.log.close()
+
+    def release_port(self) -> None:
+        """Close the bridge's port if a session left it open: a stop that
+        landed during the session's own teardown, before its close. The
+        close discards unsent output first (``_without_blocking``), so it
+        never waits for the bridge either."""
+        port, self.open_port = self.open_port, None
+        if port is not None:
+            try:
+                port.close()
+            except Exception:  # noqa: BLE001 - stopping regardless
+                pass
 
     def idle(self, seconds: float) -> None:
         """Sleep, answering control requests meanwhile."""
@@ -816,8 +1151,13 @@ class Relay:
         if request is not None:
             daemon.send_request(request)
             self.snapshot_sent_at = now
+            self.snapshot_request = (now, self.core.bridge_to_host_messages)
         if query.finished:
-            self.finish_snapshot(query.reply)
+            reply = query.reply
+            self.finish_snapshot(reply)
+            if reply.get("error") == "timeout" and \
+                    self.snapshot_request is not None:
+                self.note_unanswered(*self.snapshot_request)
 
     def accept_snapshot(self, payload: bytes) -> None:
         if self.snapshot_query is not None:
@@ -873,10 +1213,17 @@ class Relay:
             return
         query = self.identity_query
         # The bridge takes one request at a time and drops another.
+        outstanding = probe.token
         request = None if query is not None and query.token is not None \
             else probe.due(now)
+        if outstanding is not None and probe.token != outstanding and \
+                self.busy_request is not None:
+            # Only a timeout clears the token in due(); an answer clears it
+            # in accept, before this.
+            self.note_unanswered(*self.busy_request)
         if request is not None:
             daemon.send_request(request)
+            self.busy_request = (now, self.core.bridge_to_host_messages)
             if probe.attest:
                 self.attest_sent_at = now
             else:
@@ -948,6 +1295,150 @@ class Relay:
     def _answer(connection, reply: dict) -> None:
         send_line(connection, reply)
         connection.close()
+
+    # -- a session the bridge has left ----------------------------------------
+
+    def lose_session(self, reason: str, message: str) -> None:
+        """End the session the bridge has left: a support-log record says
+        why, the status leaves "running" at once with every unit offline,
+        and the relay connects again (``run`` takes SessionLost as a wait
+        reason)."""
+        self.log.record("session_retry", phase="runtime", reason=reason)
+        self.status.set(state="waiting", reason=reason, detail=message,
+                        units=[dict(unit, online=False)
+                               for unit in self.units()])
+        raise SessionLost(reason, message)
+
+    def check_dtr(self, port, seen: bool) -> bool:
+        """End the session when DTR on the bridge's port reads low after it
+        read high (``port_dtr``).
+
+        A program that opens the port while the relay holds it and lowers
+        DTR (a 1200-baud touch the bridge refused, say) lowers it for the
+        relay too, and the bridge takes that as the host leaving: it stops
+        talking to the relay, and raising DTR again does not bring that
+        session back, so the relay connects again. A port that cannot say
+        is not checked, nor one whose DTR never read high (a driver that
+        does not report it). Returns whether DTR has read high."""
+        state = port_dtr(port)
+        if state is False and seen:
+            self.lose_session(
+                "dtr-lowered", "another program used the bridge's port and "
+                "lowered its DTR line, which ends the bridge's session; "
+                "connecting again")
+        return seen or state is True
+
+    def updating_through_bridge(self) -> bool:
+        """An AMS firmware update (or listen) runs through the bridge, or the
+        relay waits to start its own update: replies may be slow then, and
+        silence is never taken for a lost session."""
+        return self.ams is not None or \
+            bool(self.status.state.get("ams_update")) or \
+            self.pending_update is not None
+
+    def note_unanswered(self, sent_at: float, heard: int) -> None:
+        """A support or busy request sent at ``sent_at``, when the session
+        had received ``heard`` bridge messages, went unanswered. Requests in
+        a row that met a bridge sending nothing at all (the count unchanged
+        from the first one's sending on) are the evidence
+        ``check_silence`` weighs; any bridge message starts it over."""
+        count = self.core.bridge_to_host_messages if self.core else None
+        if count != heard or self.updating_through_bridge():
+            self.forget_silence()
+            return
+        track = self.silence
+        if track is None or track["heard"] != count:
+            track = self.silence = {"first": sent_at, "heard": heard,
+                                    "requests": 0}
+        track["requests"] += 1
+        track["last"] = sent_at
+
+    def forget_silence(self) -> None:
+        self.silence = None
+        self.print_check = None      # a question still out is ignored
+        self.print_asked_at = None
+
+    def check_silence(self, now: float) -> None:
+        """End the session as "bridge-silent" only when SILENT_REQUESTS
+        requests in a row, spread over SILENT_SPAN_S, went unanswered with
+        not one bridge message since the first, no update runs through the
+        bridge, and Moonraker says no print is printing or paused. A print
+        that runs, or a Moonraker that does not answer, defers it: asked
+        again at a later check while the silence lasts. Never waits for
+        Moonraker (PrintCheck runs beside the loop)."""
+        track = self.silence
+        if track is None:
+            return
+        if self.core is None or \
+                self.core.bridge_to_host_messages != track["heard"] or \
+                self.updating_through_bridge():
+            self.forget_silence()
+            return
+        if track["requests"] < SILENT_REQUESTS or \
+                track["last"] - track["first"] < SILENT_SPAN_S:
+            return
+        check = self.print_check
+        if check is not None:
+            if not check.done.is_set():
+                return                   # still asking; never waited for
+            self.print_check = None
+            if check.answer == "idle":
+                self.lose_session(
+                    "bridge-silent", "the bridge stopped answering: %d "
+                    "requests in %d s got no reply and nothing else came "
+                    "from it; connecting again"
+                    % (track["requests"], int(track["last"] - track["first"])))
+            return                       # printing or unknown: later
+        if self.print_asked_at is None or \
+                now - self.print_asked_at >= PRINT_RECHECK_S:
+            self.print_asked_at = now
+            self.print_check = PrintCheck(self.print_activity)
+
+    @staticmethod
+    def print_activity() -> str:
+        """"printing" while a print is printing or paused or G-code moves
+        the printer, "idle" otherwise, "unknown" when Moonraker does not
+        answer within PRINT_QUERY_TIMEOUT_S."""
+        from cortex_bridge import cli
+        state, idle = cli.printer_activity(MOONRAKER_URL,
+                                           timeout=PRINT_QUERY_TIMEOUT_S)
+        if state is None and idle is None:
+            return "unknown"
+        if state in ("printing", "paused") or idle == "Printing":
+            return "printing"
+        return "idle"
+
+    def note_spoken(self, now: float) -> None:
+        if self.spoke_at is None and self.core is not None and \
+                self.core.host_to_bridge_messages:
+            self.spoke_at = now
+
+    def accept_roster(self, previous, statuses) -> None:
+        """A roster that repeats the previous one exactly, at least one unit
+        online, RESTART_MARGIN_S or more after the relay first spoke on
+        this connection: the bridge started a new USB session by itself
+        (another program dropped and raised DTR between two checks, say).
+
+        Its firmware (every release, 9 through 74) sends a roster only at a
+        new USB session, for a real change (a unit that restarts while
+        online is shown offline first), after a protocol fault (every unit
+        shown offline first), after a hold (the units held offline shown
+        online again), or again while the host has not spoken yet in the
+        session. It lists every unit it serves as online and drops one that
+        leaves, so a unit shows offline only during a hold, and the roster
+        after a hold differs. Only an all-offline roster could repeat for
+        another reason; it is never taken for a restart.
+
+        After a new USB session the bridge has forgotten the credits of the
+        Klipper frames it had taken, so a unit could stay stuck: the
+        session is ended and connected again."""
+        if previous is None or \
+                not any(status.online for status in statuses) or \
+                set(previous) != set(statuses):
+            return
+        if self.spoke_at is not None and \
+                time.monotonic() - self.spoke_at >= RESTART_MARGIN_S:
+            self.bridge_restarted = True
 
     # -- an AMS firmware update ------------------------------------------
 
@@ -1143,7 +1634,10 @@ class Relay:
             bridge = self._configured_port()
         bridge["image"] = IMAGE_BY_MANUFACTURER.get(bridge["manufacturer"],
                                                     "unknown")
+        if self.held_elsewhere(bridge):
+            raise self.standing_off()
         self.bridge = bridge
+        self.note_served(unit_lock.unit_key(bridge.get("serial")))
         # Only production firmware knows the identity request; lab firmware
         # treats it as a stream error, so it is never sent one.
         if bridge["image"] == "production":
@@ -1156,6 +1650,7 @@ class Relay:
                         firmware=firmware, detail="connecting to the bridge")
         self.log.record("usb_connect", device=bridge["device"])
         port = open_bridge_port(self.serial, bridge["device"])
+        self.open_port = port
         try:
             self.log.record("usb_connected", device=bridge["device"])
             initial = wait_for_roster(port)
@@ -1166,6 +1661,7 @@ class Relay:
         finally:
             if port is not None:
                 port.close()
+                self.open_port = None
         self.log.record("runtime_started",
                         runtime_protocol=RUNTIME_MUX_VERSION)
         self.last_reason = None
@@ -1181,13 +1677,39 @@ class Relay:
             self.core.support_handler = self.accept_snapshot
             self.core.kit_handler = self.accept_kit
             self.core.ams_reset_handler = self.accept_ams_reset
+        self.spoke_at = None
+        self.bridge_restarted = False
+        self.forget_silence()
+        self.core.roster_handler = self.accept_roster
         reported = query.firmware if query is not None else None
         summary_at = time.monotonic() + SUMMARY_INTERVAL
         status_at = 0.0
+        lock_at = time.monotonic() + LOCK_CHECK_INTERVAL
+        greeted = False
+        bridge_port = getattr(transport, "port", None)
         try:
+            # Opening the port raised DTR; from here on it must stay high.
+            dtr_seen = port_dtr(bridge_port) is True
             while True:
                 daemon.step(0.1)
                 now = time.monotonic()
+                self.note_spoken(now)
+                if self.bridge_restarted:
+                    self.lose_session(
+                        "bridge-restarted", "the bridge started a new session "
+                        "by itself (another program used its port); "
+                        "connecting again")
+                if now >= lock_at:
+                    lock_at = now + LOCK_CHECK_INTERVAL
+                    if self.held_elsewhere(bridge):
+                        raise self.standing_off()
+                    dtr_seen = self.check_dtr(bridge_port, dtr_seen)
+                    self.check_silence(now)
+                    if self.served_noted is not None and \
+                            now - self.served_noted >= rescue.SERVED_REFRESH_S:
+                        self.note_served(self.served_key)
+                if not greeted:
+                    greeted = self.greet(daemon, bridge, now)
                 if query is not None:
                     probe = self.busy_probe
                     # One request at a time: not while a probe's is out.
@@ -1201,11 +1723,19 @@ class Relay:
                         self.status.set(firmware=reported)
                         if query.finished:
                             self.log_identity(reported)
+                        if (reported or {}).get("state") == "known":
+                            # It runs this version: an install of it that
+                            # came back in update mode did start after all.
+                            self.rescue_memory.clear_accepted(
+                                bridge.get("serial"), reported.get("version"))
                 units = self.units()
                 online = sum(1 for unit in units if unit["online"])
                 if online or now - self.started >= READY_WAIT:
                     self.notify_ready("%d AMS online" % online)
                 if now >= status_at:
+                    # Never "running" over a port whose DTR another program
+                    # lowered since the last check.
+                    dtr_seen = self.check_dtr(bridge_port, dtr_seen)
                     detail = "%d AMS online" % online if online else \
                         "bridge connected; no AMS answering"
                     self.status.set(state="running", reason="", units=units,
@@ -1233,6 +1763,9 @@ class Relay:
             self.end_kit()
             self.core.ams_reset_handler = None
             self.end_ams_reset()
+            self.core.roster_handler = None
+            self.forget_silence()
+            self.bridge_restarted = False
             if self.snapshot_query is not None:
                 self.finish_snapshot(bridge_snapshot.failure(
                     "not-connected", "the bridge session ended before it "
@@ -1253,7 +1786,239 @@ class Relay:
             self.identity_sent_at = None
             self.log.record("traffic_summary", **self.core.support_snapshot())
             daemon.detach()
+            self.open_port = None
             self.status.set(units=self.units())
+
+    def greet(self, daemon, bridge, now: float) -> bool:
+        """One support request at the start of each connection, ignoring
+        the report: bridge 60 counts it as the host talking, so it never
+        offers its update receiver to a relay that is merely quiet (no AMS,
+        Klipper stopped). Sent as soon as the identity report allows it
+        (bridge_snapshot.gate): firmware 7 and 8 would take the request for
+        a stream fault. True once done (or never to be done)."""
+        if (bridge or {}).get("image") != "production":
+            return True
+        allowed, _error, _message = bridge_snapshot.gate(
+            bridge, self.status.state.get("firmware"))
+        if not allowed:
+            firmware = self.status.state.get("firmware") or {}
+            return firmware.get("state") not in (None, "querying")
+        if self.snapshot_query is None:
+            daemon.send_request(bridge_snapshot.make_request(
+                os.urandom(bridge_snapshot.SUPPORT_TOKEN_SIZE)))
+            self.snapshot_sent_at = now
+        return True
+
+    # -- bridge 60 rescue: an update receiver nobody asked for ---------------
+
+    def rescue_receivers(self) -> list:
+        """The update receivers of this relay's bridge that are attached.
+
+        A relay pinned to one bridge (--serial with a whole serial number)
+        acts only on that bridge's receiver; any other relay on the receiver
+        of the bridge it last served (kept across restarts), or, before it
+        served one, on the only receiver its serial pattern can match while
+        no bridge it would serve is running."""
+        ports = describe_ports(self.list_ports)
+        receivers = [port for port in ports
+                     if port["pid"] == UPDATE_RECEIVER_PID and
+                     (port["manufacturer"], port["product"]) ==
+                     RECEIVER_IDENTITY and unit_lock.unit_key(port["serial"])]
+        pinned = self.args.serial or ""
+        served = None
+        if not (pinned and not any(char in pinned for char in "*?[")):
+            served = self.current_served()
+        if pinned and not any(char in pinned for char in "*?["):
+            key = unit_lock.unit_key(pinned)
+        elif served is not None:
+            key = served
+        else:
+            mine = [port for port in receivers
+                    if rescue.receiver_matches(pinned, port["serial"])]
+            running = [port for port in ports if port["pid"] == BRIDGE_PID
+                       and (not pinned or
+                            fnmatch.fnmatchcase(port["serial"], pinned))]
+            return mine if len(mine) == 1 and not running else []
+        return [port for port in receivers
+                if unit_lock.unit_key(port["serial"]) == key]
+
+    def set_rescue(self, state: str, receiver: str, version, message: str,
+                   **extra) -> None:
+        rescue_state = {"state": state, "receiver": receiver,
+                        "version": version, "message": message,
+                        "at": _now_iso()}
+        rescue_state.update(extra)
+        self.status.set(rescue=rescue_state)
+
+    def check_rescue(self, now: float | None = None) -> None:
+        """Install the bundled firmware on an update receiver of this
+        relay's bridge that nobody asked for: after RESCUE_GRACE_S, with the
+        unit's lock free, never a package the boot refused for good, and a
+        failed transfer again only after its back-off."""
+        now = time.monotonic() if now is None else now
+        receivers = self.rescue_receivers()
+        present = {unit_lock.unit_key(port["serial"]): port
+                   for port in receivers}
+        for key in list(self.rescue_seen):
+            if key not in present:
+                del self.rescue_seen[key]
+        current = self.status.state.get("rescue") or {}
+        if not present:
+            if current.get("state") in ("waiting", "held", "backoff"):
+                self.status.set(rescue=None)
+            return
+        key, receiver = sorted(present.items())[0]
+        serial = receiver["serial"]
+        first = self.rescue_seen.setdefault(key, now)
+        if now < self.own_update_until:
+            return                 # this relay's own install left it there
+        package = self.rescue_package()
+        if package is None:
+            if current.get("state") != "no-package":
+                self.set_rescue("no-package", serial, None, "the bridge "
+                                "waits for firmware and none is bundled; "
+                                "update OpenAMS")
+            return
+        version = int(package.get("version") or 0)
+        try:
+            data = Path(package["path"]).read_bytes()
+        except OSError as exc:
+            self.set_rescue("failed", serial, version, "the bundled firmware "
+                            "cannot be read (%s)" % exc.strerror)
+            return
+        digest = hashlib.sha256(data).hexdigest()
+        verdict = self.rescue_memory.verdict(serial, digest)
+        if verdict is not None and verdict[0] == rescue.FINAL:
+            if (serial, digest) not in self.rescue_skipped:
+                self.rescue_skipped.add((serial, digest))
+                self.log.record("rescue_install", firmware_version=version,
+                                result="skipped", reason="refused-before")
+                if verdict[1].get("reason") == "not-starting":
+                    self.set_rescue("not-starting", serial, version,
+                                    "firmware version %d is installed but "
+                                    "the bridge does not start it; it needs "
+                                    "newer firmware. It is sent again once a "
+                                    "day (cortex-bridge.py forget-refusals "
+                                    "sends it at once)" % version)
+                else:
+                    self.set_rescue("rejected", serial, version, "the bridge "
+                                    "refused firmware version %d repeatedly; "
+                                    "it is sent again once a day "
+                                    "(cortex-bridge.py forget-refusals sends "
+                                    "it at once)" % version)
+            return
+        if verdict is not None:
+            if current.get("state") != "backoff":
+                self.set_rescue("backoff", serial, version, "the last install "
+                                "did not finish; trying again in %d s"
+                                % int(verdict[1] + 0.5))
+            return
+        if now - first < RESCUE_GRACE_S:
+            if current.get("state") != "waiting":
+                self.set_rescue("waiting", serial, version, "the bridge "
+                                "offers its update receiver; installing in a "
+                                "moment unless an update claims it")
+            return
+        lock = self.lock_for(key)
+        if not lock.acquire(timeout=0.0):
+            self.track_yield(key, serial, True)
+            self.set_rescue("held", serial, version, "an update "
+                            "(cortex-bridge.py update) holds the bridge")
+            return
+        self.track_yield(key, serial, False)
+        try:
+            self.rescue_install(serial, data, digest, version)
+        finally:
+            lock.release()
+            self.rescue_seen.pop(key, None)
+
+    def rescue_install(self, serial: str, data: bytes, digest: str,
+                       version: int) -> None:
+        from cortex_bridge import updater
+        install = self.install_firmware or updater.update_bridge_with_retry
+        self.rescue_skipped.discard((serial, digest))
+        self.log.record("rescue_install", firmware_version=version,
+                        result="started", reason="unrequested-receiver")
+        print("cortex-bridge: the bridge offers its update receiver; "
+              "installing the bundled firmware version %d" % version,
+              file=sys.stderr, flush=True)
+        self.set_rescue("installing", serial, version, "installing firmware "
+                        "version %d" % version, phase="starting")
+        self.status.set(state="updating", detail="installing firmware on "
+                        "the bridge's update receiver")
+
+        def progress(phase, done, total):
+            current = dict(self.status.state.get("rescue") or {})
+            current.update(phase=phase)
+            self.status.set(rescue=current)
+
+        try:
+            install(data, serial_number=serial, serial_module=self.serial,
+                    progress=progress)
+        except Exception as exc:  # every failure is remembered and shown
+            kind, reason = rescue.classify(exc, updater)
+            if self.rescue_memory.accepted_recently(serial, digest) and \
+                    updater.installed_not_starting(exc, version) is not None:
+                # This receiver accepted this package and came back in
+                # update mode; now it refuses it: it is installed, and the
+                # firmware does not start. Right for this package only (the
+                # memory is per package), so final at once.
+                self.rescue_memory.record(serial, digest, rescue.FINAL,
+                                          "not-starting",
+                                          rescue.refusal_stage(exc),
+                                          certain=True)
+                self.log.record("rescue_install", firmware_version=version,
+                                result="not-starting", reason="installed")
+                message = ("firmware version %d is installed but the bridge "
+                           "does not start it (it returned to update mode); "
+                           "it needs newer firmware. It is sent again once a "
+                           "day (cortex-bridge.py forget-refusals sends it at "
+                           "once)" % version)
+                print("cortex-bridge: %s" % message, file=sys.stderr,
+                      flush=True)
+                self.set_rescue("not-starting", serial, version, message)
+                self.status.set(state="waiting", detail="the bridge does not "
+                                "start its firmware")
+                return
+            accepted = isinstance(exc, updater.TransferInterrupted) and \
+                exc.reason_code == "not-finished"
+            entry = self.rescue_memory.record(
+                serial, digest, kind, reason,
+                rescue.refusal_stage(exc) if kind == rescue.FINAL else "",
+                accepted=accepted, version=version)
+            final = entry["kind"] == rescue.FINAL
+            refused = kind == rescue.FINAL
+            wait = int(entry["next"] - entry["at"] + 0.5)
+            self.log.record("rescue_install", firmware_version=version,
+                            result="rejected" if final else "refused"
+                            if refused else "failed",
+                            reason=_log_code(reason))
+            if final:
+                message = ("the bridge refused firmware version %d %d times "
+                           "(%s); it is sent again only once a day"
+                           % (version, entry.get("refusals", 0), exc))
+            elif refused:
+                message = ("the bridge refused firmware version %d (%s); "
+                           "trying again in %d s while the receiver is there"
+                           % (version, exc, wait))
+            else:
+                message = ("the install did not finish (%s); trying again "
+                           "in %d s while the receiver is there"
+                           % (exc, wait))
+            print("cortex-bridge: %s" % message, file=sys.stderr, flush=True)
+            self.set_rescue("rejected" if final else "failed", serial,
+                            version, message)
+            self.status.set(state="waiting", detail="firmware rescue failed")
+            return
+        self.rescue_memory.forget(serial, digest)
+        self.log.record("rescue_install", firmware_version=version,
+                        result="installed", reason="none")
+        print("cortex-bridge: installed firmware version %d on the bridge's "
+              "update receiver" % version, file=sys.stderr, flush=True)
+        self.set_rescue("installed", serial, version, "installed firmware "
+                        "version %d" % version)
+        self.status.set(state="waiting", detail="firmware installed",
+                        firmware=None)
 
     def log_identity(self, firmware: dict) -> None:
         known = firmware["state"] == "known"
@@ -1316,10 +2081,20 @@ class Relay:
                 "source": source if source in ("bundled", "file") else "file"}
 
     def update(self, connection, prepared) -> None:
-        """Install one checked package while no session holds the port."""
+        """Install one checked package while no session holds the port,
+        holding the bridge's lock meanwhile."""
         updater = prepared["updater"]
         version = prepared["version"]
         running = prepared["running"]
+        lock = self.lock_for(unit_lock.unit_key(
+            (self.bridge or {}).get("serial")))
+        if not lock.acquire(timeout=LOCK_WAIT_S):
+            self.update_failed(connection, updater.UpdateError(
+                "another update (cortex-bridge.py update) holds the bridge; "
+                "nothing was changed", reason_code="locked"),
+                running, version, touched=False)
+            connection.close()
+            return
         try:
             self.log.record("update_start", firmware_version=version,
                             source=prepared["source"])
@@ -1377,6 +2152,8 @@ class Relay:
         except Exception as exc:  # report every failure to the client
             self.update_failed(connection, exc, running, version, touched=True)
         finally:
+            lock.release()
+            self.own_update_until = time.monotonic() + OWN_UPDATE_GRACE_S
             connection.close()
 
     def update_failed(self, connection, exc, running, version: int, *,
@@ -1430,6 +2207,23 @@ def _refused(updater, detail: str):
                                    "bridge" % detail)
     error.detail = detail
     return error
+
+
+def _log_unit(unit) -> str:
+    """A unit as the support log takes it: the bridge's serial, the
+    receiver's ten digits, or "unknown"."""
+    text = (unit or "").strip().upper()
+    if text.startswith("CB") and unit_lock.unit_key(text):
+        return text
+    return unit_lock.unit_key(text) or "unknown"
+
+
+def _log_code(text: str) -> str:
+    """``text`` as a support-log code: lower-case letters, digits, dots and
+    dashes, at most 64 characters."""
+    code = "".join(char if char.isalnum() or char in ".-" else "-"
+                   for char in str(text).lower()).strip(".-")
+    return code[:64] or "error"
 
 
 def _reason_code(name: str) -> str:

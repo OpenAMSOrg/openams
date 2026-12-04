@@ -240,6 +240,15 @@ class OAMS(oams_ext.UnitHooks):
     # stopped pulling back): the reason, until the next follower request or
     # until the manager has raised it (OAMSM_CHECK_STOP, OAMSM_UNLOAD_FILAMENT).
     follower_failed = None
+    # The running forward follower failed after it was acknowledged (the unit
+    # stopped feeding while the extruder pulls): the reason and a counter, so
+    # the manager pauses a print once per failure (voron350, 2026-12-03).
+    forward_follower_failed = None
+    forward_follower_failures = 0
+    # True while a print is paused for a motion fault of this unit: the
+    # stale-fault clear after an unload must not clear that one behind the
+    # user's back (it is the reason RESUME waits).
+    print_fault_hold = False
     # Link status of a device a relaying firmware serves (C1
     # AMS_CAP_LINK_STATUS). None until the firmware has said; only an explicit
     # False means the device is unreachable.
@@ -3122,6 +3131,7 @@ class OAMS(oams_ext.UnitHooks):
                                   reason=self.REVERSE_FOLLOWER_REFUSAL)
         self.follower_refusal = None
         self.follower_failed = None
+        self.forward_follower_failed = None
         self._follower_reply = None
         self.oams_follower_cmd.send([enable, direction])
         if not enable:
@@ -3235,6 +3245,26 @@ class OAMS(oams_ext.UnitHooks):
         self.follower_failed = reason
         logging.warning("OAMS[%s]: %s", self.oams_idx, reason)
         runtime = self.runtime
+        if runtime is None:
+            return
+        lane = runtime.get_state().lanes.get(getattr(self, "fps_name", None))
+        unit = getattr(lane, "unit", None)
+        if unit is not None and unit[0] == self.oams_idx:
+            runtime.dispatch(S.FollowerApplied(self.fps_name, unit, False))
+
+    def _forward_follower_failed(self, code, value=None):
+        """The acknowledged forward follower stopped (the unit's own error):
+        the extruder pulls against a unit that no longer feeds. The lane no
+        longer reads as following, and the manager pauses a print that this
+        lane feeds (OAMSManager._check_printing_unit_faults). Runs on the
+        reactor thread (from _apply_action_status)."""
+        reason = "the unit's forward follower stopped (%s)" % (
+            self._follower_failure_detail(code, value))
+        self.follower_refusal = reason
+        self.forward_follower_failed = reason
+        self.forward_follower_failures += 1
+        logging.warning("OAMS[%s]: %s", self.oams_idx, reason)
+        runtime = getattr(self, "runtime", None)
         if runtime is None:
             return
         lane = runtime.get_state().lanes.get(getattr(self, "fps_name", None))
@@ -3759,6 +3789,9 @@ class OAMS(oams_ext.UnitHooks):
         # are not for the host to clear behind the user's back.
         if (not domain.get("motion_fault") or busy
                 or domain.get("dryer_fault") or domain.get("system_fault")):
+            return self.reactor.NEVER
+        if getattr(self, "print_fault_hold", False):
+            # The print is paused for this fault: the user clears it.
             return self.reactor.NEVER
         name = domain.get("motion_fault_name") or "motion"
         label = self._unit_label()
@@ -4612,6 +4645,12 @@ class OAMS(oams_ext.UnitHooks):
                         and code != OAMS_OP_CODE_SUCCESS
                         and not self._follower_waiting):
                     self._reverse_follower_failed(code, params.get("value"))
+                # The same for the forward follower: before, it was dropped
+                # here and the lane kept reading as following.
+                if (action == OAMS_STATUS_FORWARD_FOLLOWING
+                        and code != OAMS_OP_CODE_SUCCESS
+                        and not self._follower_waiting):
+                    self._forward_follower_failed(code, params.get("value"))
                 return
             logging.info("OAMS[%s]: ignoring non-completion action status"
                          " action=%d code=%d", self.oams_idx, action, code)

@@ -1620,6 +1620,7 @@ class OAMSManager(oams_ext.ManagerHooks):
             self._arm_followers_for_print(now)
             self._forget_faults_of_ended_print(now)
             self._print_tick(now)
+            self._check_printing_unit_faults(now)
             self._arm_followers_for_activity(now)
             self._reestablish_followers_after_restart()
             self._refresh_followers(now)
@@ -2350,6 +2351,167 @@ class OAMSManager(oams_ext.ManagerHooks):
                          " confirmed (%s); stopped, trying again in %d s",
                          fps, why, FOLLOWER_REST_RETRY_S[entry["tries"] - 1])
             entry["due"] = now + FOLLOWER_REST_RETRY_S[entry["tries"] - 1]
+
+    # A unit that stops feeding a print says so only in its own telemetry
+    # (a latched motion fault: a stalled follow, a jam) or, with a firmware
+    # that reports it, as a forward follower failure. Bridge 74 raises no
+    # fault event for a following lane and keeps commanding the follow, so on
+    # voron350 (2026-12-03) the print went on with the extruder dragging the
+    # filament through the PTFE. These pause the print, once per fault.
+    UNIT_FAULT_REPAUSE_S = 10.0
+    # A unit that stops feeding without any fault (voron350 2026-12-03: after
+    # a clear, an AMS HT accepted the follower and never moved): the extruder
+    # advanced PROGRESS_EXTRUDED_MM since the unit's encoder last moved by
+    # PROGRESS_MIN_CLICKS (about 1.1 counts a millimetre on every family)
+    # pauses the print. The distance is several buffer travels (the HT's is
+    # about 15 mm): a healthy unit draws on its buffer first and feeds in
+    # bursts, so a short distance trips on healthy prints (a guard at 20 mm
+    # paused one, 2026-12-03); a dead unit shows no counts at any distance.
+    PROGRESS_EXTRUDED_MM = 100.0
+    PROGRESS_MIN_CLICKS = 5
+
+    def _check_printing_unit_faults(self, now):
+        """Pause a print whose feeding unit raised a motion fault (a latch in
+        its domain telemetry that was not there when the print started; never
+        a dryer or system fault), whose forward follower failed after it was
+        acknowledged, or that is not feeding at all (_unit_not_feeding). One
+        pause per latch or failure. A latch that is still there after RESUME
+        pauses again (RESUME waits for the clear)."""
+        seen = self.__dict__.setdefault("_unit_motion_fault_seen", {})
+        baseline = self.__dict__.setdefault("_unit_fault_baseline", {})
+        paused = self.__dict__.setdefault("_unit_fault_paused", {})
+        handled = self.__dict__.setdefault("_unit_follower_failures_seen", {})
+        get_state = getattr(getattr(self, "runtime", None), "get_state", None)
+        if get_state is None:
+            return
+        state = self._print_stats_state(now)
+        last = self.__dict__.get("_unit_fault_print_state")
+        self._unit_fault_print_state = state
+        for name, oam in self.oams.items():
+            domain = (getattr(oam, "_telemetry", None) or {}).get("domain") \
+                or {}
+            seen[name] = domain.get("motion_fault") or 0
+            if not seen[name]:
+                baseline.pop(name, None)
+                if paused.pop(name, None) is not None:
+                    oam.print_fault_hold = False
+        if state == "printing" and last not in ("printing", "paused"):
+            # A print starts: what is latched now is not the print's.
+            baseline.clear()
+            baseline.update({n: c for n, c in seen.items() if c})
+        printing = state == "printing"
+        progress = self.__dict__.setdefault("_unit_progress", {})
+        armed = self.__dict__.setdefault("_unit_progress_armed", {})
+        if state is not None and state not in ("printing", "paused"):
+            # The print ended (or none runs): a fault it paused for is no
+            # longer the print's, so the stale-fault clear may act again.
+            for name in list(paused):
+                paused.pop(name)
+                self.oams[name].print_fault_hold = False
+        for fps, lane in get_state().lanes.items():
+            if not printing or lane.op != S.OP_LOADED or lane.unit is None:
+                progress.pop(fps, None)
+            if lane.op != S.OP_LOADED or lane.unit is None:
+                armed.pop(fps, None)
+                continue
+            found = next(((n, o) for n, o in self.oams.items()
+                          if o.oams_idx == lane.unit[0]), None)
+            if found is None:
+                continue
+            name, oam = found
+            failures = getattr(oam, "forward_follower_failures", 0)
+            new_failure = failures != handled.get(name, failures)
+            handled[name] = failures
+            if not printing:
+                continue
+            code = seen.get(name, 0)
+            domain = (getattr(oam, "_telemetry", None) or {}).get("domain") \
+                or {}
+            fault = domain.get("motion_fault_name")
+            reason = None
+            if code and fault and fault != "none" and \
+                    baseline.get(name) != code:
+                held = paused.get(name)
+                if held is None or held[0] != code:
+                    reason = "reports %s" % fault
+                elif now - held[1] >= self.UNIT_FAULT_REPAUSE_S:
+                    reason = ("still reports %s: clear it (Clear errors,"
+                              " OAMSM_CLEAR_ERRORS) before RESUME" % fault)
+                if reason is not None:
+                    paused[name] = (code, now)
+                    oam.print_fault_hold = True
+            if reason is None and new_failure:
+                reason = getattr(oam, "forward_follower_failed", None) or \
+                    "the unit's forward follower stopped"
+            if reason is None:
+                reason = self._unit_not_feeding(fps, name, oam, now)
+            recent = self.__dict__.setdefault("_unit_fault_pause_at", {})
+            if reason is not None and \
+                    now - recent.get(fps, -1e9) >= self.UNIT_FAULT_REPAUSE_S:
+                # One PAUSE for one event: a follower failure followed by the
+                # latch it leads to, before the first PAUSE has run, is one.
+                recent[fps] = now
+                self._pause_for_unit_fault(fps, lane, name, oam, reason)
+
+    def _unit_not_feeding(self, fps, name, oam, now):
+        """The reason to pause when the extruder has advanced
+        PROGRESS_EXTRUDED_MM since the encoder of the unit feeding `fps` last
+        changed (a dead unit shows no counts at any distance); else None.
+        Measured from the last movement, not from a window's oldest sample, so
+        a unit that fed and then died is caught after the same distance."""
+        progress = self.__dict__.setdefault("_unit_progress", {})
+        extruder = getattr(self.fpss.get(fps), "extruder", None)
+        position = getattr(extruder, "last_position", None)
+        clicks = getattr(oam, "encoder_clicks", None)
+        if not isinstance(position, (int, float)) or \
+                not isinstance(clicks, (int, float)):
+            progress.pop(fps, None)
+            return None
+        # Armed only once this unit's count has been seen to report: non-zero
+        # or changing since the lane was loaded from it (the load moves it).
+        # A count a family never reports stays 0 and never pauses a print.
+        armed = self.__dict__.setdefault("_unit_progress_armed", {})
+        entry = armed.get(fps)
+        if entry is None or entry[0] != name:
+            entry = armed[fps] = [name, clicks, False]
+        if clicks or clicks != entry[1]:
+            entry[2] = True
+        if not entry[2]:
+            progress.pop(fps, None)
+            return None
+        mark = progress.get(fps)
+        if mark is None or mark[0] != name or \
+                abs(clicks - mark[1]) >= self.PROGRESS_MIN_CLICKS:
+            progress[fps] = (name, clicks, position)
+            return None
+        advanced = position - mark[2]
+        if advanced < self.PROGRESS_EXTRUDED_MM:
+            return None
+        progress[fps] = (name, clicks, position)
+        return ("is not feeding: its encoder moved %d counts while the"
+                " extruder advanced %.0f mm" % (abs(clicks - mark[1]),
+                                                advanced))
+
+    def _pause_for_unit_fault(self, fps, lane, name, oam, reason):
+        """Pause the print for a fault of the unit feeding `fps`: the lane
+        reads as not following (the print's re-arm brings the follower back
+        after the clear and RESUME), and the PAUSE runs in a reactor callback
+        of its own, as in _pause_for_follower."""
+        label = (oam._unit_label() if callable(getattr(oam, "_unit_label",
+                                                        None)) else name)
+        group = getattr(lane, "group", None)
+        text = ("%s %s while feeding %s; the print is paused. Clear the fault"
+                " (Clear errors), check the filament path, then RESUME."
+                % (label, reason, group or "lane %s" % fps))
+        logging.warning("OpenAMS: %s", text)
+        try:
+            self.runtime.dispatch(S.FollowerApplied(fps, lane.unit, False))
+        except Exception:
+            logging.exception("OAMS: could not mark the follower of lane %s"
+                              " stopped", fps)
+        runtime = self.runtime
+        self.reactor.register_callback(
+            lambda eventtime: runtime._pause(text))
 
     def _pause_for_follower(self, fps, lane):
         """Pause the print because the lane's forward follower could not be

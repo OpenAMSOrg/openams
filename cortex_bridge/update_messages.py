@@ -58,6 +58,15 @@ def explain(error: str, *, reason_code: str = "", detail: str = "",
     """Return {"summary", "outcome", "action"} for one update failure."""
     version = "version %d" % package if package else "this firmware"
 
+    if error == "RelayOtherUser":
+        user = detail or "another user"
+        return {
+            "summary": "The OpenAMS relay belongs to user %s, and this "
+                       "user cannot reach it." % user,
+            "outcome": "Nothing was changed.",
+            "action": "Run `cortex-bridge.py update` as %s, or with sudo."
+                      % user,
+        }
     if error == "AlreadyInstalled":
         return {
             "summary": "The bridge already runs %s." % version,
@@ -168,12 +177,48 @@ def explain(error: str, *, reason_code: str = "", detail: str = "",
                       "runs. If that is already this version or a newer one, "
                       "there is nothing to do. Otherwise %s." % SUPPORT,
         }
-    if error == "TransferInterrupted":
-        summary = ("The bridge accepted the firmware but did not finish "
-                   "installing it." if reason_code == "not-finished" else
-                   "The transfer to the bridge stopped part-way.")
+    if error == "InstalledNotStarting" and reason_code == "not-back":
         return {
-            "summary": summary,
+            "summary": "The bridge already holds %s, installed during the "
+                       "wait, but did not come back on USB running it."
+                       % version,
+            "outcome": "The AMS stay offline until newer firmware is "
+                       "installed.",
+            "action": "Unplug the bridge's USB cable and plug it back in: it "
+                      "then offers its update mode within 10 minutes. Update "
+                      "OpenAMS to receive newer bridge firmware and run "
+                      "`cortex-bridge.py update --wait`; if there is none "
+                      "yet, %s." % SUPPORT,
+        }
+    if error == "InstalledNotStarting":
+        return {
+            "summary": "The bridge installed %s but does not start it: it "
+                       "returned to update mode, and refuses the same "
+                       "firmware as installed." % version,
+            "outcome": "The AMS stay offline until newer firmware is "
+                       "installed. Sending this firmware again changes "
+                       "nothing.",
+            "action": "Update OpenAMS to receive newer bridge firmware, then "
+                      "run `cortex-bridge.py update --wait`; if there is none "
+                      "yet, %s." % SUPPORT,
+        }
+    if error == "TransferInterrupted":
+        if reason_code == "not-finished":
+            # The bridge does not report what it installed: an install that
+            # did not finish and new firmware that does not start look the
+            # same from here.
+            return {
+                "summary": "The bridge accepted the firmware but came back in "
+                           "update mode: either the install did not finish, "
+                           "or the new firmware does not start.",
+                "outcome": _left_in(post_state or "receiver", running),
+                "action": "Keep USB and 24 V connected and %s (that is "
+                          "safe). If the bridge comes back in update mode "
+                          "again, the firmware does not start on it: %s."
+                          % (AGAIN, SUPPORT),
+            }
+        return {
+            "summary": "The transfer to the bridge stopped part-way.",
             "outcome": _left_in(post_state or "receiver", running),
             "action": "Keep USB and 24 V connected and %s; the bridge "
                       "finishes the update then." % AGAIN,
@@ -210,6 +255,14 @@ def explain(error: str, *, reason_code: str = "", detail: str = "",
             "summary": "More than one Cortex Bridge is connected.",
             "outcome": "Nothing was changed.",
             "action": "Disconnect every bridge except the one to update and "
+                      "%s." % AGAIN,
+        }
+    if reason_code == "locked":
+        return {
+            "summary": "Another update is running on this bridge.",
+            "outcome": "Nothing was changed.",
+            "action": "Wait until it has finished (the relay installing "
+                      "firmware, or another `cortex-bridge.py update`), then "
                       "%s." % AGAIN,
         }
     if reason_code == "port-in-use":

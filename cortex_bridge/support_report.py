@@ -146,6 +146,8 @@ def snapshot_text(result: dict, redactor: redact.Redactor) -> str:
         lines.extend(reading.get("dryers") or [])
         # The AMS's motor readings around an unload (bridge firmware 15).
         lines.extend(reading.get("motor_samples") or [])
+        # The boot, and the update-mode visits (bridge firmware 60).
+        lines.extend(reading.get("rescue") or [])
     else:
         lines.append(result.get("text") or "unavailable")
     lines.append("")

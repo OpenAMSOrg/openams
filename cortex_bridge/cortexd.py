@@ -23,6 +23,7 @@ import fcntl
 import os
 import pathlib
 import selectors
+import termios
 import time
 import tty
 from collections import deque
@@ -408,6 +409,12 @@ class NodeEndpoint:
         self.to_host = bytearray()
         self.decoder = KlipperFrameDecoder()
         self.host_read_retry_at = 0.0
+        # Klipper has the PTY closed (its reads give EIO): what the node
+        # sends then is for nobody. Bytes dropped instead of queued, and
+        # whether the core already reported this episode.
+        self.host_absent = False
+        self.dropped_host_bytes = 0
+        self.drop_reported = False
         device_dir.mkdir(parents=True, exist_ok=True)
         master_fd, slave_fd = os.openpty()
         try:
@@ -476,13 +483,51 @@ class NodeEndpoint:
                 # temporarily remove it from the selector to avoid a CPU spin.
                 self.host_read_retry_at = time.monotonic() + \
                     PTY_REOPEN_RETRY_INTERVAL
+                self._host_gone()
                 return
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                self._host_present(False)
                 return
             raise
         if data:
             self.host_read_retry_at = 0.0
+            self._host_present(True)
             self.frames.extend(self.decoder.feed(data))
+
+    def _host_gone(self, force: bool = False) -> None:
+        """Nobody has the PTY open. What was written to the master since
+        Klipper closed it still sits in the kernel and would reach the next
+        opener: flush it, as everything queued from now on is dropped. Once
+        is enough per absence (nothing is written while it lasts), except
+        after a write that failed with EIO (``force``)."""
+        if self.host_absent and not force:
+            return
+        self.host_absent = True
+        try:
+            termios.tcflush(self.master_fd, termios.TCOFLUSH)
+        except (OSError, termios.error):
+            pass
+        # Bytes already moved to the slave's input queue are not reached by
+        # the master's flush: clear that queue through a brief open of the
+        # slave (the state after the close is the same: no reader).
+        try:
+            fd = os.open(str(self.path), os.O_RDWR | os.O_NOCTTY |
+                         os.O_NONBLOCK)
+        except OSError:
+            return
+        try:
+            termios.tcflush(fd, termios.TCIFLUSH)
+        except (OSError, termios.error):
+            pass
+        finally:
+            os.close(fd)
+
+    def _host_present(self, data: bool) -> None:
+        # A drop episode ends when a reader is back or reads again, not on
+        # every empty read of one that stopped reading.
+        if self.host_absent or data:
+            self.drop_reported = False
+        self.host_absent = False
 
     def wants_host_read(self, now: float | None = None) -> bool:
         if now is None:
@@ -508,12 +553,28 @@ class NodeEndpoint:
             raise ProtocolError("invalid returned node credits")
         self.credits += returned
 
-    def write_host(self, frames: bytes) -> None:
+    def write_host(self, frames: bytes) -> int:
+        """Queue the node's frames for Klipper. Returns the bytes dropped:
+        with the PTY closed (Klipper stopped) the frames are for nobody, and
+        the next opener must not get them; with a reader that stopped
+        reading, the backlog it never took goes instead of the bridge
+        session, whose end would cut every AMS behind the bridge."""
         _validate_serial(frames, True)
+        if self.host_absent:
+            self.dropped_host_bytes += len(frames)
+            return len(frames)
+        dropped = 0
         if len(self.to_host) + len(frames) > PTY_WRITE_MAX:
-            raise ProtocolError("PTY output backpressure exceeded")
+            dropped = len(self.to_host)
+            self.to_host.clear()
+            if len(frames) > PTY_WRITE_MAX:
+                # A batch larger than the whole queue goes with the backlog.
+                self.dropped_host_bytes += dropped + len(frames)
+                return dropped + len(frames)
+            self.dropped_host_bytes += dropped
         self.to_host.extend(frames)
         self.flush_host()
+        return dropped
 
     def flush_host(self) -> None:
         while self.to_host:
@@ -524,6 +585,7 @@ class NodeEndpoint:
                     # No slave is open. A reply from the previous Klipper
                     # connection must not be delivered to the next opener.
                     self.to_host.clear()
+                    self._host_gone(force=True)
                     return
                 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                     return
@@ -551,6 +613,7 @@ class NodeEndpoint:
                     if exc.errno == errno.EIO:
                         self.host_read_retry_at = time.monotonic() + \
                             PTY_REOPEN_RETRY_INTERVAL
+                        self._host_gone()
                     break
                 raise
 
@@ -591,6 +654,11 @@ class CortexCore:
         # And for each AMS_RESET_REPORT payload (the AMS numbering reset).
         self.ams_reset_handler: Callable[[bytes], None] | None = None
         self.ams_reset_handler_errors = 0
+        # Called after each roster is applied with the connection's previous
+        # roster (None for its first) and this one; never fatal.
+        self.roster_handler: Callable[..., None] | None = None
+        self.roster_handler_errors = 0
+        self.roster_statuses: tuple[NodeStatus, ...] | None = None
         self.bridge_to_host_messages = 0
         self.bridge_to_host_bytes = 0
         self.host_to_bridge_messages = 0
@@ -642,6 +710,7 @@ class CortexCore:
             endpoint.decoder.reset_metrics()
         self.connection_epoch = connection_epoch
         self.roster_generation = None
+        self.roster_statuses = None
         self.bridge_to_host_messages = 0
         self.bridge_to_host_bytes = 0
         self.host_to_bridge_messages = 0
@@ -656,6 +725,7 @@ class CortexCore:
             endpoint.revoke()
         self.connection_epoch = None
         self.roster_generation = None
+        self.roster_statuses = None
         self._report("runtime_detach")
 
     def _endpoint(self, uid: bytes) -> NodeEndpoint:
@@ -732,11 +802,17 @@ class CortexCore:
             for status in statuses:
                 self._endpoint(status.uid).apply(status)
             self.roster_generation = generation
+            previous, self.roster_statuses = self.roster_statuses, statuses
             self._report(
                 "runtime_roster", generation=generation,
                 nodes=len(statuses),
                 online=sum(1 for status in statuses if status.online),
             )
+            if self.roster_handler is not None:
+                try:
+                    self.roster_handler(previous, statuses)
+                except Exception:  # noqa: BLE001 - see above
+                    self.roster_handler_errors += 1
             return
         if self.roster_generation is None:
             raise ProtocolError("node data before roster snapshot")
@@ -748,8 +824,15 @@ class CortexCore:
             if not endpoint.online:
                 raise ProtocolError("node data from offline UID")
             endpoint.return_credits(returned)
-            if frames:
-                endpoint.write_host(frames)
+            if frames and endpoint.write_host(frames) and \
+                    not endpoint.drop_reported:
+                endpoint.drop_reported = True
+                self._report(
+                    "pty_output_dropped", node=uid.hex(),
+                    reason="no-reader" if endpoint.host_absent
+                    else "not-read",
+                    dropped_bytes=endpoint.dropped_host_bytes,
+                )
 
     def collect_outbound(self) -> list[bytes]:
         if self.connection_epoch is None or self.roster_generation is None:

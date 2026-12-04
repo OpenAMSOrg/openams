@@ -89,8 +89,12 @@ class CortexBridgeInstallTests(unittest.TestCase):
         self.assertNotIn("Requires=", dropin.read_text())
         self.assertTrue(self.system_file(
             "/etc/udev/rules.d/99-cortex-bridge.rules").is_file())
-        self.assertIn("d /dev/oams 2775 root dialout", self.system_file(
-            "/etc/tmpfiles.d/cortex-bridge.conf").read_text())
+        tmpfiles = self.system_file(
+            "/etc/tmpfiles.d/cortex-bridge.conf").read_text()
+        self.assertIn("d /dev/oams 2775 root dialout", tmpfiles)
+        # The unit lock shared by the relay and `cortex-bridge.py update`.
+        self.assertIn("d /run/lock/cortex-bridge 2775 root dialout", tmpfiles)
+        self.assertIn("StateDirectory=cortex-bridge", text)
         conf = (self.config / "moonraker.conf").read_text()
         self.assertEqual(conf.count("[openams_bridge]"), 1)
         # Moonraker accepts only the entry's name, klipper and moonraker; the

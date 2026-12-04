@@ -1,0 +1,1357 @@
+{
+ "format": 1,
+ "source": "Support snapshot golden vectors from the bridge firmware's encoder, simulator build; message_hex wraps the body in a SupportReport with token 01020304 and status 0.",
+ "decoder": "cortex_bridge.bridge_snapshot; system.rescue_reason as OpenAMS names it (3 silent_port, 4 no_host).",
+ "vectors": [
+  {
+   "name": "silent_bus",
+   "body_hex": "0101230000000900002af81800007f007701000100000fa000000212fe729c360401010100000230000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000031c00000095000000000000005200000000000000000000000000000095043300000000000000000000000000ff000000000000ff000000000000000000000000180000000000000000000000000000000000051600000001000000000000000000000000000000000000",
+   "message_hex": "040900c801020304000101230000000900002af81800007f007701000100000fa000000212fe729c360401010100000230000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000031c00000095000000000000005200000000000000000000000000000095043300000000000000000000000000ff000000000000ff000000000000000000000000180000000000000000000000000000000000051600000001000000000000000000000000000000000000",
+   "decoded": {
+    "format": 1,
+    "system": {
+     "app_version": 9,
+     "uptime_ms": 11000,
+     "reset_flags": 24,
+     "boot_status": 0,
+     "genuine_status": 0,
+     "image": {
+      "tx": true,
+      "motion": true,
+      "dryer": true,
+      "tray_info": true,
+      "tag_read": true,
+      "diagnostics": true,
+      "production": true,
+      "application": false
+     },
+     "min_evidence": "hypothesis",
+     "policy": {
+      "requested": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      },
+      "effective": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      }
+     },
+     "role": {
+      "master": true,
+      "foreign_master": false,
+      "tx_fault": false,
+      "awaiting": false
+     },
+     "master_acquisitions": 1,
+     "master_since_ms": 4000,
+     "max_pass_gap_us": 530,
+     "boot_id": "fe729c36",
+     "rescue_reason": "no_host",
+     "rescue_stage": 1,
+     "rescue_counter": 1,
+     "rescue_visits": 1,
+     "usb_irqs_detached": 0,
+     "usb_status_giveups": 0
+    },
+    "line": {
+     "bytes": 0,
+     "parity_errors": 0,
+     "framing_errors": 0,
+     "noise_errors": 0,
+     "overruns": 0,
+     "messages": 0,
+     "check_errors": 0,
+     "malformed": 0,
+     "skipped_bytes": 0,
+     "first_rx_ms": null,
+     "last_rx_ms": null,
+     "last_answer_ms": null
+    },
+    "master": {
+     "requests": 149,
+     "answers": 0,
+     "unanswered": 82,
+     "send_failures": 0,
+     "foreign_requests": 0,
+     "unmatched_answers": 0,
+     "sent_messages": 149
+    },
+    "discovery": {
+     "announces": 0,
+     "first_announce_ms": null,
+     "last_announce_ms": null,
+     "last_announce_marker": null,
+     "last_announce_tag_family": "none",
+     "offers": 0,
+     "offer_giveups": 0,
+     "last_offer_index": null,
+     "last_offer_basis": "none",
+     "last_offer_ms": null,
+     "identity_conflicts": 0,
+     "candidates_dropped": 0,
+     "index_polls": 24,
+     "refused_unsupported_family": 0,
+     "refused_index_mismatch": 0,
+     "refused_over_capacity": 0,
+     "refused_duplicate_identity": 0,
+     "refused_tag_model_mismatch": 0,
+     "admitted": 0,
+     "candidates": 0,
+     "omitted": 0,
+     "last_announce_tag_suffix": null
+    },
+    "host": {
+     "usb_sessions": 1,
+     "protocol_faults": 0,
+     "recoveries": 0,
+     "host_messages": 0,
+     "host_dropped": 0,
+     "host_stale": 0,
+     "update_refused": 0,
+     "attach_refused": 0,
+     "roster_rejected": 0
+    },
+    "units": [],
+    "candidates": [],
+    "feed_failures": [],
+    "dryers": [],
+    "refusals": []
+   }
+  },
+  {
+   "name": "refused_with_suffix",
+   "body_hex": "01012300000009000032c81800007f007701000100000fa000000212fe729c360401010100000230000003f0000000000000000000000000000000000000001600000000000000000000000000000fa20000300d0000300d031c000000c9000000160000005d000000000000000000000000000000c904330000000a00000fa2000024b9fe00000000010000800500002710000000000000001e000000010000000000000001004e373030051600000001000000000000000000000000000000000000111d800402000103000d1d150003000c0002000027110000300d004e373030200d0000292880020103004e373030",
+   "message_hex": "040900f6010203040001012300000009000032c81800007f007701000100000fa000000212fe729c360401010100000230000003f0000000000000000000000000000000000000001600000000000000000000000000000fa20000300d0000300d031c000000c9000000160000005d000000000000000000000000000000c904330000000a00000fa2000024b9fe00000000010000800500002710000000000000001e000000010000000000000001004e373030051600000001000000000000000000000000000000000000111d800402000103000d1d150003000c0002000027110000300d004e373030200d0000292880020103004e373030",
+   "decoded": {
+    "format": 1,
+    "system": {
+     "app_version": 9,
+     "uptime_ms": 13000,
+     "reset_flags": 24,
+     "boot_status": 0,
+     "genuine_status": 0,
+     "image": {
+      "tx": true,
+      "motion": true,
+      "dryer": true,
+      "tray_info": true,
+      "tag_read": true,
+      "diagnostics": true,
+      "production": true,
+      "application": false
+     },
+     "min_evidence": "hypothesis",
+     "policy": {
+      "requested": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      },
+      "effective": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      }
+     },
+     "role": {
+      "master": true,
+      "foreign_master": false,
+      "tx_fault": false,
+      "awaiting": false
+     },
+     "master_acquisitions": 1,
+     "master_since_ms": 4000,
+     "max_pass_gap_us": 530,
+     "boot_id": "fe729c36",
+     "rescue_reason": "no_host",
+     "rescue_stage": 1,
+     "rescue_counter": 1,
+     "rescue_visits": 1,
+     "usb_irqs_detached": 0,
+     "usb_status_giveups": 0
+    },
+    "line": {
+     "bytes": 1008,
+     "parity_errors": 0,
+     "framing_errors": 0,
+     "noise_errors": 0,
+     "overruns": 0,
+     "messages": 22,
+     "check_errors": 0,
+     "malformed": 0,
+     "skipped_bytes": 0,
+     "first_rx_ms": 4002,
+     "last_rx_ms": 12301,
+     "last_answer_ms": 12301
+    },
+    "master": {
+     "requests": 201,
+     "answers": 22,
+     "unanswered": 93,
+     "send_failures": 0,
+     "foreign_requests": 0,
+     "unmatched_answers": 0,
+     "sent_messages": 201
+    },
+    "discovery": {
+     "announces": 10,
+     "first_announce_ms": 4002,
+     "last_announce_ms": 9401,
+     "last_announce_marker": "ams_ht",
+     "last_announce_tag_family": "unknown",
+     "offers": 1,
+     "offer_giveups": 0,
+     "last_offer_index": 128,
+     "last_offer_basis": "marker_ht",
+     "last_offer_ms": 10000,
+     "identity_conflicts": 0,
+     "candidates_dropped": 0,
+     "index_polls": 30,
+     "refused_unsupported_family": 0,
+     "refused_index_mismatch": 1,
+     "refused_over_capacity": 0,
+     "refused_duplicate_identity": 0,
+     "refused_tag_model_mismatch": 0,
+     "admitted": 0,
+     "candidates": 1,
+     "omitted": 0,
+     "last_announce_tag_suffix": "N700"
+    },
+    "host": {
+     "usb_sessions": 1,
+     "protocol_faults": 0,
+     "recoveries": 0,
+     "host_messages": 0,
+     "host_dropped": 0,
+     "host_stale": 0,
+     "update_refused": 0,
+     "attach_refused": 0,
+     "roster_rejected": 0
+    },
+    "units": [],
+    "candidates": [
+     {
+      "index": 128,
+      "link": "refused",
+      "refusal": "index_mismatch",
+      "waiting": "none",
+      "family": "ams1",
+      "model_class": "supported",
+      "tag_family": "unknown",
+      "flags": {
+       "model": true,
+       "identity": false,
+       "status": true,
+       "announce": true,
+       "conflict": false,
+       "fresh": false,
+       "synthetic": false
+      },
+      "ams_version": [
+       29,
+       21,
+       0,
+       3
+      ],
+      "answers": 12,
+      "timeouts": 2,
+      "first_seen_ms": 10001,
+      "last_answer_ms": 12301,
+      "ams_error": 0,
+      "tag_suffix": "N700"
+     }
+    ],
+    "feed_failures": [],
+    "dryers": [],
+    "refusals": [
+     {
+      "at_ms": 10536,
+      "index": 128,
+      "reason": "index_mismatch",
+      "family": "ams1",
+      "model_class": "supported",
+      "tag_family": "unknown",
+      "tag_suffix": "N700"
+     }
+    ]
+   }
+  },
+  {
+   "name": "one_admitted_unit",
+   "body_hex": "01012300000009000023281800007f007701000100000fa0000002b2fe729c36040101010000023000000d56000000000000000000000000000000000000003d00000000000000000000000000000fa2000022ef000022ef031c000000a10000003d00000034000000000000000000000000000000a1043300000000000000000000000000ff000000000000ff000000000000000000000000110000000000000000000001010000000000051600000001000000000000000000000000000000000000103800151a58f193490002021d150003003d0000000022ef0000010f010000ffffffff0f00000000ffff00000000ffff0000000000004e3537331417000000003900000000f998000000000000000000000000",
+   "message_hex": "0409011b010203040001012300000009000023281800007f007701000100000fa0000002b2fe729c36040101010000023000000d56000000000000000000000000000000000000003d00000000000000000000000000000fa2000022ef000022ef031c000000a10000003d00000034000000000000000000000000000000a1043300000000000000000000000000ff000000000000ff000000000000000000000000110000000000000000000001010000000000051600000001000000000000000000000000000000000000103800151a58f193490002021d150003003d0000000022ef0000010f010000ffffffff0f00000000ffff00000000ffff0000000000004e3537331417000000003900000000f998000000000000000000000000",
+   "decoded": {
+    "format": 1,
+    "system": {
+     "app_version": 9,
+     "uptime_ms": 9000,
+     "reset_flags": 24,
+     "boot_status": 0,
+     "genuine_status": 0,
+     "image": {
+      "tx": true,
+      "motion": true,
+      "dryer": true,
+      "tray_info": true,
+      "tag_read": true,
+      "diagnostics": true,
+      "production": true,
+      "application": false
+     },
+     "min_evidence": "hypothesis",
+     "policy": {
+      "requested": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      },
+      "effective": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      }
+     },
+     "role": {
+      "master": true,
+      "foreign_master": false,
+      "tx_fault": false,
+      "awaiting": false
+     },
+     "master_acquisitions": 1,
+     "master_since_ms": 4000,
+     "max_pass_gap_us": 690,
+     "boot_id": "fe729c36",
+     "rescue_reason": "no_host",
+     "rescue_stage": 1,
+     "rescue_counter": 1,
+     "rescue_visits": 1,
+     "usb_irqs_detached": 0,
+     "usb_status_giveups": 0
+    },
+    "line": {
+     "bytes": 3414,
+     "parity_errors": 0,
+     "framing_errors": 0,
+     "noise_errors": 0,
+     "overruns": 0,
+     "messages": 61,
+     "check_errors": 0,
+     "malformed": 0,
+     "skipped_bytes": 0,
+     "first_rx_ms": 4002,
+     "last_rx_ms": 8943,
+     "last_answer_ms": 8943
+    },
+    "master": {
+     "requests": 161,
+     "answers": 61,
+     "unanswered": 52,
+     "send_failures": 0,
+     "foreign_requests": 0,
+     "unmatched_answers": 0,
+     "sent_messages": 161
+    },
+    "discovery": {
+     "announces": 0,
+     "first_announce_ms": null,
+     "last_announce_ms": null,
+     "last_announce_marker": null,
+     "last_announce_tag_family": "none",
+     "offers": 0,
+     "offer_giveups": 0,
+     "last_offer_index": null,
+     "last_offer_basis": "none",
+     "last_offer_ms": null,
+     "identity_conflicts": 0,
+     "candidates_dropped": 0,
+     "index_polls": 17,
+     "refused_unsupported_family": 0,
+     "refused_index_mismatch": 0,
+     "refused_over_capacity": 0,
+     "refused_duplicate_identity": 0,
+     "refused_tag_model_mismatch": 0,
+     "admitted": 1,
+     "candidates": 1,
+     "omitted": 0,
+     "last_announce_tag_suffix": null
+    },
+    "host": {
+     "usb_sessions": 1,
+     "protocol_faults": 0,
+     "recoveries": 0,
+     "host_messages": 0,
+     "host_dropped": 0,
+     "host_stale": 0,
+     "update_refused": 0,
+     "attach_refused": 0,
+     "roster_rejected": 0
+    },
+    "units": [
+     {
+      "slot": 0,
+      "uid": "151a58f19349",
+      "index": 0,
+      "link": "online",
+      "family": "ams2pro",
+      "ams_version": [
+       29,
+       21,
+       0,
+       3
+      ],
+      "answers": 61,
+      "timeouts": 0,
+      "last_answer_ms": 8943,
+      "ams_error": 0,
+      "motion_error": 0,
+      "ams_state": "idle",
+      "spools_present": 15,
+      "host": {
+       "attached": true,
+       "configured": false,
+       "heard": false,
+       "follower_standby": false,
+       "latch": "none"
+      },
+      "configurations": 0,
+      "host_quiet_ms": null,
+      "operation": {
+       "active": false,
+       "kind": null
+      },
+      "stage": "none",
+      "fault_severity": "none",
+      "fault_code": 0,
+      "fault_bay": null,
+      "loaded_bay": null,
+      "path_mm": 0,
+      "failures": 0,
+      "last_failure_kind": null,
+      "last_failure_outcome": null,
+      "last_failure_detail": 0,
+      "last_failure_ms": null,
+      "tag_suffix": "N573"
+     }
+    ],
+    "candidates": [],
+    "feed_failures": [],
+    "dryers": [],
+    "motor_samples": [
+     {
+      "slot": 0,
+      "age_ms": 57,
+      "primitive": 0,
+      "reference": 0,
+      "odo_mm": 0,
+      "buffer": -1640,
+      "m22": 0,
+      "m24": 0,
+      "m26": 0,
+      "m28": 0,
+      "m30": 0,
+      "m32": 0
+     }
+    ],
+    "refusals": []
+   }
+  },
+  {
+   "name": "ams1_rewind_failed",
+   "body_hex": "01012300000009000055f21800007f007709000100000fa0000002b2fe729c360401010100000230000060cd000000000000000000000000000000000000020900000000000000000000000000000fa2000055b7000055b7031c0000037e00000209000000c80000000000000000000000000000037e043300000000000000000000000000ff000000000000ff000000000000000000000000210000000000000000000001010000000000051600000001000000000000000000000000000000000000103800df5d1d75218e0002011d15000302090000000055b70000010f070001000000000f0002010100ff07f800010003001b000041354e30303012180000000004b0000002580000025900000fa0000018313f031417000000003b00000257f998000000000000000000000000",
+   "message_hex": "04090135010203040001012300000009000055f21800007f007709000100000fa0000002b2fe729c360401010100000230000060cd000000000000000000000000000000000000020900000000000000000000000000000fa2000055b7000055b7031c0000037e00000209000000c80000000000000000000000000000037e043300000000000000000000000000ff000000000000ff000000000000000000000000210000000000000000000001010000000000051600000001000000000000000000000000000000000000103800df5d1d75218e0002011d15000302090000000055b70000010f070001000000000f0002010100ff07f800010003001b000041354e30303012180000000004b0000002580000025900000fa0000018313f031417000000003b00000257f998000000000000000000000000",
+   "decoded": {
+    "format": 1,
+    "system": {
+     "app_version": 9,
+     "uptime_ms": 22002,
+     "reset_flags": 24,
+     "boot_status": 0,
+     "genuine_status": 0,
+     "image": {
+      "tx": true,
+      "motion": true,
+      "dryer": true,
+      "tray_info": true,
+      "tag_read": true,
+      "diagnostics": true,
+      "production": true,
+      "application": false
+     },
+     "min_evidence": "hypothesis",
+     "policy": {
+      "requested": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      },
+      "effective": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      }
+     },
+     "role": {
+      "master": true,
+      "foreign_master": false,
+      "tx_fault": false,
+      "awaiting": true
+     },
+     "master_acquisitions": 1,
+     "master_since_ms": 4000,
+     "max_pass_gap_us": 690,
+     "boot_id": "fe729c36",
+     "rescue_reason": "no_host",
+     "rescue_stage": 1,
+     "rescue_counter": 1,
+     "rescue_visits": 1,
+     "usb_irqs_detached": 0,
+     "usb_status_giveups": 0
+    },
+    "line": {
+     "bytes": 24781,
+     "parity_errors": 0,
+     "framing_errors": 0,
+     "noise_errors": 0,
+     "overruns": 0,
+     "messages": 521,
+     "check_errors": 0,
+     "malformed": 0,
+     "skipped_bytes": 0,
+     "first_rx_ms": 4002,
+     "last_rx_ms": 21943,
+     "last_answer_ms": 21943
+    },
+    "master": {
+     "requests": 894,
+     "answers": 521,
+     "unanswered": 200,
+     "send_failures": 0,
+     "foreign_requests": 0,
+     "unmatched_answers": 0,
+     "sent_messages": 894
+    },
+    "discovery": {
+     "announces": 0,
+     "first_announce_ms": null,
+     "last_announce_ms": null,
+     "last_announce_marker": null,
+     "last_announce_tag_family": "none",
+     "offers": 0,
+     "offer_giveups": 0,
+     "last_offer_index": null,
+     "last_offer_basis": "none",
+     "last_offer_ms": null,
+     "identity_conflicts": 0,
+     "candidates_dropped": 0,
+     "index_polls": 33,
+     "refused_unsupported_family": 0,
+     "refused_index_mismatch": 0,
+     "refused_over_capacity": 0,
+     "refused_duplicate_identity": 0,
+     "refused_tag_model_mismatch": 0,
+     "admitted": 1,
+     "candidates": 1,
+     "omitted": 0,
+     "last_announce_tag_suffix": null
+    },
+    "host": {
+     "usb_sessions": 1,
+     "protocol_faults": 0,
+     "recoveries": 0,
+     "host_messages": 0,
+     "host_dropped": 0,
+     "host_stale": 0,
+     "update_refused": 0,
+     "attach_refused": 0,
+     "roster_rejected": 0
+    },
+    "units": [
+     {
+      "slot": 0,
+      "uid": "df5d1d75218e",
+      "index": 0,
+      "link": "online",
+      "family": "ams1",
+      "ams_version": [
+       29,
+       21,
+       0,
+       3
+      ],
+      "answers": 521,
+      "timeouts": 0,
+      "last_answer_ms": 21943,
+      "ams_error": 0,
+      "motion_error": 0,
+      "ams_state": "idle",
+      "spools_present": 15,
+      "host": {
+       "attached": true,
+       "configured": true,
+       "heard": true,
+       "follower_standby": false,
+       "latch": "none"
+      },
+      "configurations": 1,
+      "host_quiet_ms": 0,
+      "operation": {
+       "active": false,
+       "kind": null
+      },
+      "stage": "none",
+      "fault_severity": "pause",
+      "fault_code": 257,
+      "fault_bay": 0,
+      "loaded_bay": null,
+      "path_mm": 2040,
+      "failures": 1,
+      "last_failure_kind": "load",
+      "last_failure_outcome": "timeout",
+      "last_failure_detail": 27,
+      "last_failure_ms": 16693,
+      "tag_suffix": "N000"
+     }
+    ],
+    "candidates": [],
+    "feed_failures": [
+     {
+      "slot": 0,
+      "index": 0,
+      "odo_start_mm": 1200,
+      "odo_low_mm": 600,
+      "odo_at_mm": 601,
+      "since_progress_ms": 4000,
+      "feed_ms": 6193,
+      "odo_flags": {
+       "start": true,
+       "base": true,
+       "rewind_seen": true,
+       "rewinding": true,
+       "at_valid": true,
+       "rule": true,
+       "retract": false
+      },
+      "ams_state": "moving"
+     }
+    ],
+    "dryers": [],
+    "motor_samples": [
+     {
+      "slot": 0,
+      "age_ms": 59,
+      "primitive": 0,
+      "reference": 0,
+      "odo_mm": 599,
+      "buffer": -1640,
+      "m22": 0,
+      "m24": 0,
+      "m26": 0,
+      "m28": 0,
+      "m30": 0,
+      "m32": 0
+     }
+    ],
+    "refusals": []
+   }
+  },
+  {
+   "name": "ams2_dryer_cooldown",
+   "body_hex": "010123000000090001388b1800007f007701000100000fa0000002b2fe729c3604010101000002300000a5b1000000000000000000000000000000000000031000000000000000000000000000000fa20001383300013833031c00000952000003100000036e00000000000000000000000000000952043300000000000000000000000000ff000000000000ff000000000000000000000000210000000000000000000001010000000000051600000001000000000000000000000000000000000000103800098c21d3911f0002021d15000303100000000138330000010f070001000000000f00000000ffff00000000ffff0000000000004e353733134e00000400040001a10500002781000130de3700e8030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002d000000010055ff011417000000005800000000f998000000000000000000000000",
+   "message_hex": "0409016b0102030400010123000000090001388b1800007f007701000100000fa0000002b2fe729c3604010101000002300000a5b1000000000000000000000000000000000000031000000000000000000000000000000fa20001383300013833031c00000952000003100000036e00000000000000000000000000000952043300000000000000000000000000ff000000000000ff000000000000000000000000210000000000000000000001010000000000051600000001000000000000000000000000000000000000103800098c21d3911f0002021d15000303100000000138330000010f070001000000000f00000000ffff00000000ffff0000000000004e353733134e00000400040001a10500002781000130de3700e8030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002d000000010055ff011417000000005800000000f998000000000000000000000000",
+   "decoded": {
+    "format": 1,
+    "system": {
+     "app_version": 9,
+     "uptime_ms": 80011,
+     "reset_flags": 24,
+     "boot_status": 0,
+     "genuine_status": 0,
+     "image": {
+      "tx": true,
+      "motion": true,
+      "dryer": true,
+      "tray_info": true,
+      "tag_read": true,
+      "diagnostics": true,
+      "production": true,
+      "application": false
+     },
+     "min_evidence": "hypothesis",
+     "policy": {
+      "requested": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      },
+      "effective": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      }
+     },
+     "role": {
+      "master": true,
+      "foreign_master": false,
+      "tx_fault": false,
+      "awaiting": false
+     },
+     "master_acquisitions": 1,
+     "master_since_ms": 4000,
+     "max_pass_gap_us": 690,
+     "boot_id": "fe729c36",
+     "rescue_reason": "no_host",
+     "rescue_stage": 1,
+     "rescue_counter": 1,
+     "rescue_visits": 1,
+     "usb_irqs_detached": 0,
+     "usb_status_giveups": 0
+    },
+    "line": {
+     "bytes": 42417,
+     "parity_errors": 0,
+     "framing_errors": 0,
+     "noise_errors": 0,
+     "overruns": 0,
+     "messages": 784,
+     "check_errors": 0,
+     "malformed": 0,
+     "skipped_bytes": 0,
+     "first_rx_ms": 4002,
+     "last_rx_ms": 79923,
+     "last_answer_ms": 79923
+    },
+    "master": {
+     "requests": 2386,
+     "answers": 784,
+     "unanswered": 878,
+     "send_failures": 0,
+     "foreign_requests": 0,
+     "unmatched_answers": 0,
+     "sent_messages": 2386
+    },
+    "discovery": {
+     "announces": 0,
+     "first_announce_ms": null,
+     "last_announce_ms": null,
+     "last_announce_marker": null,
+     "last_announce_tag_family": "none",
+     "offers": 0,
+     "offer_giveups": 0,
+     "last_offer_index": null,
+     "last_offer_basis": "none",
+     "last_offer_ms": null,
+     "identity_conflicts": 0,
+     "candidates_dropped": 0,
+     "index_polls": 33,
+     "refused_unsupported_family": 0,
+     "refused_index_mismatch": 0,
+     "refused_over_capacity": 0,
+     "refused_duplicate_identity": 0,
+     "refused_tag_model_mismatch": 0,
+     "admitted": 1,
+     "candidates": 1,
+     "omitted": 0,
+     "last_announce_tag_suffix": null
+    },
+    "host": {
+     "usb_sessions": 1,
+     "protocol_faults": 0,
+     "recoveries": 0,
+     "host_messages": 0,
+     "host_dropped": 0,
+     "host_stale": 0,
+     "update_refused": 0,
+     "attach_refused": 0,
+     "roster_rejected": 0
+    },
+    "units": [
+     {
+      "slot": 0,
+      "uid": "098c21d3911f",
+      "index": 0,
+      "link": "online",
+      "family": "ams2pro",
+      "ams_version": [
+       29,
+       21,
+       0,
+       3
+      ],
+      "answers": 784,
+      "timeouts": 0,
+      "last_answer_ms": 79923,
+      "ams_error": 0,
+      "motion_error": 0,
+      "ams_state": "idle",
+      "spools_present": 15,
+      "host": {
+       "attached": true,
+       "configured": true,
+       "heard": true,
+       "follower_standby": false,
+       "latch": "none"
+      },
+      "configurations": 1,
+      "host_quiet_ms": 0,
+      "operation": {
+       "active": false,
+       "kind": null
+      },
+      "stage": "none",
+      "fault_severity": "none",
+      "fault_code": 0,
+      "fault_bay": null,
+      "loaded_bay": null,
+      "path_mm": 0,
+      "failures": 0,
+      "last_failure_kind": null,
+      "last_failure_outcome": null,
+      "last_failure_detail": 0,
+      "last_failure_ms": null,
+      "tag_suffix": "N573"
+     }
+    ],
+    "candidates": [],
+    "feed_failures": [],
+    "dryers": [
+     {
+      "slot": 0,
+      "index": 0,
+      "vent_state": "cooldown",
+      "opened_by": "none",
+      "closed_by": "end",
+      "pulses": 1,
+      "vent_flags": {
+       "enabled": true,
+       "timed": false,
+       "forcing": false,
+       "cooling": false,
+       "fast": false,
+       "open_at_pulse": true,
+       "vents_open": false,
+       "rotate": true
+      },
+      "ended": {
+       "cool_down": true,
+       "stop": false,
+       "unit_off": true,
+       "vents_opened": false,
+       "capped": false
+      },
+      "last_pulse_ms": 10113,
+      "reply_ms": 78046,
+      "reply_length": 55,
+      "reply": "00e8030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002d000000",
+      "start": "confirmed",
+      "start_state": 0,
+      "start_lanes": 85,
+      "start_bay": null,
+      "reply_accepted": true
+     }
+    ],
+    "motor_samples": [
+     {
+      "slot": 0,
+      "age_ms": 88,
+      "primitive": 0,
+      "reference": 0,
+      "odo_mm": 0,
+      "buffer": -1640,
+      "m22": 0,
+      "m24": 0,
+      "m26": 0,
+      "m28": 0,
+      "m30": 0,
+      "m32": 0
+     }
+    ],
+    "refusals": []
+   }
+  },
+  {
+   "name": "ams2_dryer_refused_hub",
+   "body_hex": "0101230000000900002ee11800007f007709000100000fa0000002b2fe729c3604010101000002300000146e000000000000000000000000000000000000005e00000000000000000000000000000fa200002eca00002eca031c000001000000005e0000005400000000000000000000000000000100043300000000000000000000000000ff000000000000ff0000000000000000000000001b00000000000000000000010100000000000516000000010000000000000000000000000000000000001038008271fa7e95620002021d150003005e000000002eca0000010f070001000000000f0002020502ff00000000ffff0000000000004e353733134e00000000000000010000000000000027323700e8030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004007502011417000000004400000000f998000000000000000000000000",
+   "message_hex": "0409016b01020304000101230000000900002ee11800007f007709000100000fa0000002b2fe729c3604010101000002300000146e000000000000000000000000000000000000005e00000000000000000000000000000fa200002eca00002eca031c000001000000005e0000005400000000000000000000000000000100043300000000000000000000000000ff000000000000ff0000000000000000000000001b00000000000000000000010100000000000516000000010000000000000000000000000000000000001038008271fa7e95620002021d150003005e000000002eca0000010f070001000000000f0002020502ff00000000ffff0000000000004e353733134e00000000000000010000000000000027323700e8030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004007502011417000000004400000000f998000000000000000000000000",
+   "decoded": {
+    "format": 1,
+    "system": {
+     "app_version": 9,
+     "uptime_ms": 12001,
+     "reset_flags": 24,
+     "boot_status": 0,
+     "genuine_status": 0,
+     "image": {
+      "tx": true,
+      "motion": true,
+      "dryer": true,
+      "tray_info": true,
+      "tag_read": true,
+      "diagnostics": true,
+      "production": true,
+      "application": false
+     },
+     "min_evidence": "hypothesis",
+     "policy": {
+      "requested": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      },
+      "effective": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      }
+     },
+     "role": {
+      "master": true,
+      "foreign_master": false,
+      "tx_fault": false,
+      "awaiting": true
+     },
+     "master_acquisitions": 1,
+     "master_since_ms": 4000,
+     "max_pass_gap_us": 690,
+     "boot_id": "fe729c36",
+     "rescue_reason": "no_host",
+     "rescue_stage": 1,
+     "rescue_counter": 1,
+     "rescue_visits": 1,
+     "usb_irqs_detached": 0,
+     "usb_status_giveups": 0
+    },
+    "line": {
+     "bytes": 5230,
+     "parity_errors": 0,
+     "framing_errors": 0,
+     "noise_errors": 0,
+     "overruns": 0,
+     "messages": 94,
+     "check_errors": 0,
+     "malformed": 0,
+     "skipped_bytes": 0,
+     "first_rx_ms": 4002,
+     "last_rx_ms": 11978,
+     "last_answer_ms": 11978
+    },
+    "master": {
+     "requests": 256,
+     "answers": 94,
+     "unanswered": 84,
+     "send_failures": 0,
+     "foreign_requests": 0,
+     "unmatched_answers": 0,
+     "sent_messages": 256
+    },
+    "discovery": {
+     "announces": 0,
+     "first_announce_ms": null,
+     "last_announce_ms": null,
+     "last_announce_marker": null,
+     "last_announce_tag_family": "none",
+     "offers": 0,
+     "offer_giveups": 0,
+     "last_offer_index": null,
+     "last_offer_basis": "none",
+     "last_offer_ms": null,
+     "identity_conflicts": 0,
+     "candidates_dropped": 0,
+     "index_polls": 27,
+     "refused_unsupported_family": 0,
+     "refused_index_mismatch": 0,
+     "refused_over_capacity": 0,
+     "refused_duplicate_identity": 0,
+     "refused_tag_model_mismatch": 0,
+     "admitted": 1,
+     "candidates": 1,
+     "omitted": 0,
+     "last_announce_tag_suffix": null
+    },
+    "host": {
+     "usb_sessions": 1,
+     "protocol_faults": 0,
+     "recoveries": 0,
+     "host_messages": 0,
+     "host_dropped": 0,
+     "host_stale": 0,
+     "update_refused": 0,
+     "attach_refused": 0,
+     "roster_rejected": 0
+    },
+    "units": [
+     {
+      "slot": 0,
+      "uid": "8271fa7e9562",
+      "index": 0,
+      "link": "online",
+      "family": "ams2pro",
+      "ams_version": [
+       29,
+       21,
+       0,
+       3
+      ],
+      "answers": 94,
+      "timeouts": 0,
+      "last_answer_ms": 11978,
+      "ams_error": 0,
+      "motion_error": 0,
+      "ams_state": "idle",
+      "spools_present": 15,
+      "host": {
+       "attached": true,
+       "configured": true,
+       "heard": true,
+       "follower_standby": false,
+       "latch": "none"
+      },
+      "configurations": 1,
+      "host_quiet_ms": 0,
+      "operation": {
+       "active": false,
+       "kind": null
+      },
+      "stage": "none",
+      "fault_severity": "pause",
+      "fault_code": 517,
+      "fault_bay": 2,
+      "loaded_bay": null,
+      "path_mm": 0,
+      "failures": 0,
+      "last_failure_kind": null,
+      "last_failure_outcome": null,
+      "last_failure_detail": 0,
+      "last_failure_ms": null,
+      "tag_suffix": "N573"
+     }
+    ],
+    "candidates": [],
+    "feed_failures": [],
+    "dryers": [
+     {
+      "slot": 0,
+      "index": 0,
+      "vent_state": "idle",
+      "opened_by": "none",
+      "closed_by": "none",
+      "pulses": 0,
+      "vent_flags": {
+       "enabled": true,
+       "timed": false,
+       "forcing": false,
+       "cooling": false,
+       "fast": false,
+       "open_at_pulse": false,
+       "vents_open": false,
+       "rotate": false
+      },
+      "ended": {
+       "cool_down": false,
+       "stop": false,
+       "unit_off": false,
+       "vents_opened": false,
+       "capped": false
+      },
+      "last_pulse_ms": null,
+      "reply_ms": 10034,
+      "reply_length": 55,
+      "reply": "00e80300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "start": "refused_hub",
+      "start_state": 0,
+      "start_lanes": 117,
+      "start_bay": 2,
+      "reply_accepted": true
+     }
+    ],
+    "motor_samples": [
+     {
+      "slot": 0,
+      "age_ms": 68,
+      "primitive": 0,
+      "reference": 0,
+      "odo_mm": 0,
+      "buffer": -1640,
+      "m22": 0,
+      "m24": 0,
+      "m26": 0,
+      "m28": 0,
+      "m30": 0,
+      "m32": 0
+     }
+    ],
+    "refusals": []
+   }
+  },
+  {
+   "name": "ams1_retract_stalled",
+   "body_hex": "01012300000009000061ab1800007f007709000100000fa0000002b2fe729c36040101010000023000008d56000000000000000000000000000000000000030600000000000000000000000000000fa20000616500006165031c000004bb00000306000000eb000000000000000000000000000004bb043300000000000000000000000000ff000000000000ff0000000000000000000000002100000000000000000000010100000000000516000000010000000000000000000000000000000000001038006af420814dce0002011d15000303060000000061650000010f070001000000000f0002010100ff07f800010103001d000059da4e30303012180000000007d0000007d0000007d000000fa000001964730314170000000c76030007d0f99800000000000000000000000014170000000bf2030007d0f99800000000000000000000000014170000000b72030007d0f99800000000000000000000000014170000000aeb030007d0f99800000000000000000000000014170000000a6e030007d0f998000000000000000000000000141700000009ea030007d0f998000000000000000000000000",
+   "message_hex": "040901b2010203040001012300000009000061ab1800007f007709000100000fa0000002b2fe729c36040101010000023000008d56000000000000000000000000000000000000030600000000000000000000000000000fa20000616500006165031c000004bb00000306000000eb000000000000000000000000000004bb043300000000000000000000000000ff000000000000ff0000000000000000000000002100000000000000000000010100000000000516000000010000000000000000000000000000000000001038006af420814dce0002011d15000303060000000061650000010f070001000000000f0002010100ff07f800010103001d000059da4e30303012180000000007d0000007d0000007d000000fa000001964730314170000000c76030007d0f99800000000000000000000000014170000000bf2030007d0f99800000000000000000000000014170000000b72030007d0f99800000000000000000000000014170000000aeb030007d0f99800000000000000000000000014170000000a6e030007d0f998000000000000000000000000141700000009ea030007d0f998000000000000000000000000",
+   "decoded": {
+    "format": 1,
+    "system": {
+     "app_version": 9,
+     "uptime_ms": 25003,
+     "reset_flags": 24,
+     "boot_status": 0,
+     "genuine_status": 0,
+     "image": {
+      "tx": true,
+      "motion": true,
+      "dryer": true,
+      "tray_info": true,
+      "tag_read": true,
+      "diagnostics": true,
+      "production": true,
+      "application": false
+     },
+     "min_evidence": "hypothesis",
+     "policy": {
+      "requested": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      },
+      "effective": {
+       "master": true,
+       "motion": true,
+       "dryer": true
+      }
+     },
+     "role": {
+      "master": true,
+      "foreign_master": false,
+      "tx_fault": false,
+      "awaiting": true
+     },
+     "master_acquisitions": 1,
+     "master_since_ms": 4000,
+     "max_pass_gap_us": 690,
+     "boot_id": "fe729c36",
+     "rescue_reason": "no_host",
+     "rescue_stage": 1,
+     "rescue_counter": 1,
+     "rescue_visits": 1,
+     "usb_irqs_detached": 0,
+     "usb_status_giveups": 0
+    },
+    "line": {
+     "bytes": 36182,
+     "parity_errors": 0,
+     "framing_errors": 0,
+     "noise_errors": 0,
+     "overruns": 0,
+     "messages": 774,
+     "check_errors": 0,
+     "malformed": 0,
+     "skipped_bytes": 0,
+     "first_rx_ms": 4002,
+     "last_rx_ms": 24933,
+     "last_answer_ms": 24933
+    },
+    "master": {
+     "requests": 1211,
+     "answers": 774,
+     "unanswered": 235,
+     "send_failures": 0,
+     "foreign_requests": 0,
+     "unmatched_answers": 0,
+     "sent_messages": 1211
+    },
+    "discovery": {
+     "announces": 0,
+     "first_announce_ms": null,
+     "last_announce_ms": null,
+     "last_announce_marker": null,
+     "last_announce_tag_family": "none",
+     "offers": 0,
+     "offer_giveups": 0,
+     "last_offer_index": null,
+     "last_offer_basis": "none",
+     "last_offer_ms": null,
+     "identity_conflicts": 0,
+     "candidates_dropped": 0,
+     "index_polls": 33,
+     "refused_unsupported_family": 0,
+     "refused_index_mismatch": 0,
+     "refused_over_capacity": 0,
+     "refused_duplicate_identity": 0,
+     "refused_tag_model_mismatch": 0,
+     "admitted": 1,
+     "candidates": 1,
+     "omitted": 0,
+     "last_announce_tag_suffix": null
+    },
+    "host": {
+     "usb_sessions": 1,
+     "protocol_faults": 0,
+     "recoveries": 0,
+     "host_messages": 0,
+     "host_dropped": 0,
+     "host_stale": 0,
+     "update_refused": 0,
+     "attach_refused": 0,
+     "roster_rejected": 0
+    },
+    "units": [
+     {
+      "slot": 0,
+      "uid": "6af420814dce",
+      "index": 0,
+      "link": "online",
+      "family": "ams1",
+      "ams_version": [
+       29,
+       21,
+       0,
+       3
+      ],
+      "answers": 774,
+      "timeouts": 0,
+      "last_answer_ms": 24933,
+      "ams_error": 0,
+      "motion_error": 0,
+      "ams_state": "idle",
+      "spools_present": 15,
+      "host": {
+       "attached": true,
+       "configured": true,
+       "heard": true,
+       "follower_standby": false,
+       "latch": "none"
+      },
+      "configurations": 1,
+      "host_quiet_ms": 0,
+      "operation": {
+       "active": false,
+       "kind": null
+      },
+      "stage": "none",
+      "fault_severity": "pause",
+      "fault_code": 257,
+      "fault_bay": 0,
+      "loaded_bay": null,
+      "path_mm": 2040,
+      "failures": 1,
+      "last_failure_kind": "unload",
+      "last_failure_outcome": "timeout",
+      "last_failure_detail": 29,
+      "last_failure_ms": 23002,
+      "tag_suffix": "N000"
+     }
+    ],
+    "candidates": [],
+    "feed_failures": [
+     {
+      "slot": 0,
+      "index": 0,
+      "odo_start_mm": 2000,
+      "odo_low_mm": 2000,
+      "odo_at_mm": 2000,
+      "since_progress_ms": 4000,
+      "feed_ms": 6500,
+      "odo_flags": {
+       "start": true,
+       "base": true,
+       "rewind_seen": false,
+       "rewinding": false,
+       "at_valid": true,
+       "rule": true,
+       "retract": true
+      },
+      "ams_state": "moving"
+     }
+    ],
+    "dryers": [],
+    "motor_samples": [
+     {
+      "slot": 0,
+      "age_ms": 3190,
+      "primitive": 3,
+      "reference": 0,
+      "odo_mm": 2000,
+      "buffer": -1640,
+      "m22": 0,
+      "m24": 0,
+      "m26": 0,
+      "m28": 0,
+      "m30": 0,
+      "m32": 0
+     },
+     {
+      "slot": 0,
+      "age_ms": 3058,
+      "primitive": 3,
+      "reference": 0,
+      "odo_mm": 2000,
+      "buffer": -1640,
+      "m22": 0,
+      "m24": 0,
+      "m26": 0,
+      "m28": 0,
+      "m30": 0,
+      "m32": 0
+     },
+     {
+      "slot": 0,
+      "age_ms": 2930,
+      "primitive": 3,
+      "reference": 0,
+      "odo_mm": 2000,
+      "buffer": -1640,
+      "m22": 0,
+      "m24": 0,
+      "m26": 0,
+      "m28": 0,
+      "m30": 0,
+      "m32": 0
+     },
+     {
+      "slot": 0,
+      "age_ms": 2795,
+      "primitive": 3,
+      "reference": 0,
+      "odo_mm": 2000,
+      "buffer": -1640,
+      "m22": 0,
+      "m24": 0,
+      "m26": 0,
+      "m28": 0,
+      "m30": 0,
+      "m32": 0
+     },
+     {
+      "slot": 0,
+      "age_ms": 2670,
+      "primitive": 3,
+      "reference": 0,
+      "odo_mm": 2000,
+      "buffer": -1640,
+      "m22": 0,
+      "m24": 0,
+      "m26": 0,
+      "m28": 0,
+      "m30": 0,
+      "m32": 0
+     },
+     {
+      "slot": 0,
+      "age_ms": 2538,
+      "primitive": 3,
+      "reference": 0,
+      "odo_mm": 2000,
+      "buffer": -1640,
+      "m22": 0,
+      "m24": 0,
+      "m26": 0,
+      "m28": 0,
+      "m30": 0,
+      "m32": 0
+     }
+    ],
+    "refusals": []
+   }
+  }
+ ]
+}

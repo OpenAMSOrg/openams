@@ -20,6 +20,9 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=@PYTHON@ -m cortex_bridge.relay --log-file @LOG_FILE@
 RuntimeDirectory=cortex-bridge
 RuntimeDirectoryMode=0755
+# What a bridge's boot refused, kept across restarts (cortex_bridge/rescue.py).
+StateDirectory=cortex-bridge
+StateDirectoryMode=0750
 Restart=always
 RestartSec=2
 TimeoutStartSec=90

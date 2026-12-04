@@ -2,6 +2,13 @@
  "schema": 1,
  "packages": [
   {
+   "version": 76,
+   "file": "bridge-76.oac2",
+   "sha256": "fa95ac234e0a51aefc0349afc47c3811e330d94f5b39bfb3ee4af190302a359c",
+   "released": "2026-12-03",
+   "notes": "The bridge can bring itself back: if it fails to start three times in a row, or no computer talks to it for a while, it offers its update mode on USB by itself and the OpenAMS relay reinstalls the firmware bundled with OpenAMS (`cortex-bridge.py update --wait` does the same by hand). A short communication error between the printer and the bridge no longer makes every AMS reconnect and no longer pauses a running print. When an AMS reports a feed fault while it feeds the toolhead, the bridge stops driving it and reports the fault, so OpenAMS pauses the print; the feed comes back after Clear errors and RESUME. The bridge's periodic self-check no longer runs in the middle of a load or an unload."
+  },
+  {
    "version": 48,
    "file": "bridge-48.oac2",
    "sha256": "53d8f48f781478c3ca9b12aba85ea425696e3fc5e0252aee1178c3afa17a1c6a",

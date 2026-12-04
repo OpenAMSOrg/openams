@@ -215,11 +215,21 @@ succeeds.
 | `The transfer to the bridge stopped part-way.` | USB or power was interrupted. |
 | `The bridge reports fault F-...` | The bridge's own startup check failed. The code says which. |
 | `No Cortex Bridge is visible on USB.` | Cable, port or power. |
-| `The bridge accepted the firmware but did not come back on USB.` | It may be installed; reconnect USB and run `version`. |
+| `The bridge accepted the firmware but did not come back on USB.` | It may be installed; reconnect USB and run `version`. Firmware that does not start and takes more than 40 seconds to return to update mode is also reported this way. |
+| `The bridge accepted the firmware but came back in update mode: ...` | Either the install did not finish, or the new firmware does not start; the bridge cannot tell which. Running `update` again is safe. If it comes back in update mode again, send support the report. |
+| `The bridge already holds version N, installed during the wait, but did not come back on USB running it.` | `update --wait` installed the firmware, and nothing came back on USB before the wait ended, or the bridge refused the same firmware again after a replug (firmware that does not start, or one without the USB port OpenAMS uses). Only newer firmware helps. Unplug its USB cable and plug it back in; it then offers its update mode within 10 minutes. Exit code 3. |
+| `The bridge installed version N but does not start it: ...` | The firmware is installed, but it does not run on this bridge, which went back to update mode and refuses the same firmware again. Only newer firmware helps. `update --wait` exits with code 3 here. |
 | `More than one Cortex Bridge is connected.` | Leave only the one to update. |
 | `The printer is printing.` or `The printer is paused.` | Finish or cancel the print first. |
+| `Another update is running on this bridge.` | The relay is installing firmware, or another `update` runs. Wait for it to finish. |
 
 The sentences after the first line say what to do in each case.
+
+Stopping an update with Ctrl-C (exit code 130), or with `kill` (SIGTERM,
+exit code 143), says where it stopped (before the bridge wrote anything,
+while it wrote, or after); running the update again is safe. An update
+started in the background by a script ignores Ctrl-C, as background
+commands do; stop it with `kill`.
 
 After an interrupted update the bridge waits for firmware, the AMS stay
 offline, and `version` says `the bridge is waiting for firmware`. The bridge
@@ -230,6 +240,45 @@ To send support everything they need, run
 `python3 ~/openams/tools/cortex-bridge.py support`; the report includes the
 version the bridge reported and the result of the last update
 ([the support report](support-report.md)).
+
+## A bridge that does not start, or that the relay cannot reach
+
+From firmware 60 a bridge brings itself back: if it fails to start three
+times in a row, or no computer talks to it for a while, it offers its update
+mode on USB by itself, for 30 seconds at a time. When the relay sees that,
+it waits 3 seconds and installs the firmware bundled with OpenAMS, logs it,
+and shows it in `status`. After an install that did not finish, or a
+refusal, it tries again after 30 seconds, then 1, 2, 5 and 10 minutes. Once
+the bridge has refused the same package three times, the relay offers it
+only once a day. After a repair, or to have it try again at once:
+
+```bash
+python3 ~/openams/tools/cortex-bridge.py forget-refusals
+```
+
+The relay installs only on the bridge it last served (for three weeks after
+it last saw it). After replacing a bridge with one that can only offer its
+update mode, add `--served`, or bring it back with `update --wait --serial`.
+
+To bring a bridge back yourself, for example with firmware from support:
+
+```bash
+python3 ~/openams/tools/cortex-bridge.py update --wait
+```
+
+It waits up to 30 minutes (`--wait 5400` for 90) and installs the moment
+the bridge offers its update mode. If the bridge still runs, it asks it to
+switch first; if that is refused, it keeps the bridge's port open without
+sending anything, and the bridge offers its update mode within 5 minutes.
+If nothing happens, unplug the bridge's USB cable and plug it back in: it
+then offers its update mode within 10 minutes. While an AMS dryer runs, the
+bridge waits for the dry for up to an hour before it offers its update mode
+by itself (it then stops the dryer first); stop the dryer to have it offer
+sooner, or give `update` a longer `--wait`. With more than one bridge
+attached, or known to this printer, add `--serial <serial number>`. While
+`update` runs, the relay keeps off the bridge, so Klipper has no AMS until
+it finishes. It refuses to start while the printer prints or is paused; if
+the bridge is not working anyway, `--force` waits all the same.
 
 ## Where to go next
 

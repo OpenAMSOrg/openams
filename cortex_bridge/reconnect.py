@@ -33,11 +33,13 @@ SETTLE_SECONDS = 8.0
 # an earlier Klipper (the bridge keeps it until a reset from a connected
 # Klipper), or one that answered after Klipper had given up on it.
 SHUTDOWN_AT_START = "config as it is shutdown"
+# Klipper's shutdown when an AMS port closed under it (the relay restarted).
+LOST_COMMUNICATION = "Lost communication with MCU"
 RESTART_CLEARS = (
     SHUTDOWN_AT_START,
     "Failed automated reset of MCU",
     "Unable to connect",
-    "Lost communication with MCU",
+    LOST_COMMUNICATION,
 )
 
 

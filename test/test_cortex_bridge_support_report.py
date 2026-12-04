@@ -1015,6 +1015,40 @@ class SnapshotTests(Fixture):
         self.assertIn("Next step: No AMS answers. The bridge reports: The "
                       "bridge sends on the AMS data line", report.text)
 
+    def test_a_relay_yield_with_the_receivers_ten_digits_passes(self):
+        # The relay logs a yield with the receiver's ten digits as `unit`
+        # (bridge 60, H-8); the report keeps it and its last check passes.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from cortex_bridge.support_log import GatewaySupportLog
+        sources = self.sources()
+        log = GatewaySupportLog(sources.support_log)
+        log.record("update_yield", result="started", reason="held",
+                   unit="0123456789", holder_pid=4242)
+        log.record("update_yield", result="ended", reason="released",
+                   unit="0123456789", holder_pid=0)
+        log.close()
+        report = support_report.build(sources)
+        self.assertEqual(report.removed_lines, 0, report.text)
+        self.assertIn('"unit":"0123456789"', report.text.replace(" ", ""))
+        self.assertIn('"holder_pid":4242', report.text.replace(" ", ""))
+
+    def test_a_bridge_60_snapshot_shows_its_boot_and_rescues(self):
+        # The firmware's own bridge 60 vector: it entered its update mode by
+        # itself (no host talked to it) before this start; a run without
+        # rescues reads 0 visits.
+        with open(Path(__file__).resolve().parent / "fixtures" /
+                  "bridge_snapshot" / "vectors_bridge60.json",
+                  encoding="utf-8") as handle:
+            decoded = json.load(handle)["vectors"][0]["decoded"]
+        _, section = self.snapshot_section(decoded)
+        self.assertIn("Boot: field boot v1 (fe729c36).", section)
+        self.assertIn("Before this start the bridge entered its update mode "
+                      "because no host talked to it (back-off stage 1, start "
+                      "1). 1 visit to update mode since power-on.", section)
+        for line in ('"boot_id": "fe729c36"', '"rescue_reason": "no_host"',
+                     '"rescue_visits": 1', '"usb_status_giveups": 0'):
+            self.assertIn(line, section)
+
     def test_a_refusal_names_the_reason_and_the_suffix(self):
         _, section = self.snapshot_section(
             self.vector("refused_at_ht_index"))

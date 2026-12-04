@@ -17,7 +17,9 @@ What the host sees on USB (vendor 1a86):
                lab images), serial "CB" + 12 hex digits. Normal operation.
   receiver     1a86:fe10 "Cortex Updater": the boot is waiting for a package.
                After an interrupted install the bridge stays here until a
-               package installs, and ``update_bridge`` resumes from here.
+               package installs, and ``update_bridge`` resumes from here;
+               firmware 60 and later also come back here when they cannot
+               start.
   fault        1a86:fe10 "Cortex Fault": the boot refuses to run or install.
                Its serial number is the fault code (for example F-BOARD-01).
                It has no serial port; on Linux it is found through sysfs.
@@ -50,6 +52,7 @@ and the result says so. The boot always verifies the signature itself.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -57,11 +60,18 @@ import struct
 import time
 import zlib
 
+try:                                  # POSIX only; elsewhere pyserial's open
+    import fcntl
+    import termios
+except ImportError:                   # pragma: no cover - not Linux
+    fcntl = termios = None
+
 __all__ = [
     "UpdateError", "PackageRefused", "BridgeNotFound", "BridgeAmbiguous",
     "UpdateModeRefused", "TransferInterrupted", "ReceiverRejected",
-    "BridgeFault", "Bridge", "inspect_package", "find_bridges",
-    "update_bridge", "receiver_serial_for",
+    "BridgeFault", "InstalledNotStarting", "Bridge", "inspect_package",
+    "find_bridges", "update_bridge", "receiver_serial_for",
+    "installed_not_starting", "raw_first",
 ]
 
 # ---- USB identities ---------------------------------------------------------
@@ -153,6 +163,13 @@ TOUCH_DTR_HOLD_S = 0.05
 SETTLE_S = 0.2                 # let udev finish before opening or classifying
 POLL_S = 0.1
 INTERRUPTED_DISCONNECT_S = 10.0
+# After a complete transfer (accepted, or refused once read) the firmware may
+# not start: firmware 60 and later then try three starts and offer the
+# update receiver on the fourth, which takes up to about half a minute. The
+# bridge is waited for this long before it counts as not back; a healthy one
+# is back within seconds, so this costs nothing then. Firmware that needs
+# longer is reported as not back ("did-not-return").
+ACCEPTED_RETURN_S = 40.0
 RECEIVER_HOST_WAIT_S = 30.0    # an unclaimed receiver resets to the firmware
 
 
@@ -219,6 +236,45 @@ class ReceiverRejected(UpdateError):
         super().__init__(message, report, reason_code)
         self.post_state = post_state
         self.stopped_at = stopped_at
+
+
+class InstalledNotStarting(UpdateError):
+    """The bridge accepted the package and came back in its update receiver,
+    and the same receiver then refused the same package before writing it:
+    the boot keeps it as installed, but the new firmware does not start
+    (firmware 60 and later return to update mode when they cannot). Only a
+    newer package helps; sending this one again changes nothing."""
+
+    reason_code = "not-starting"
+    post_state = STATE_RECEIVER
+
+    def __init__(self, message: str, report: dict | None = None,
+                 reason_code: str = "not-starting"):
+        # "not-back": installed during `update --wait`, and the bridge never
+        # came back running it before the wait ended.
+        super().__init__(message, report, reason_code)
+        self.post_state = STATE_RECEIVER if reason_code == "not-starting" \
+            else "unknown"
+
+
+def installed_not_starting(error, version=None):
+    """``error`` as an ``InstalledNotStarting`` when it is a refusal in the
+    first pass (the version check) after which the bridge is back in its
+    update receiver, else None. Only the caller knows that this receiver
+    accepted this very package just before, which is what makes the refusal
+    mean "already installed" rather than "not for this bridge". A refusal
+    after which the application runs again is not this: that firmware
+    starts (read its version)."""
+    if not isinstance(error, ReceiverRejected) or \
+            (error.report or {}).get("passes") != 1 or \
+            error.post_state != STATE_RECEIVER:
+        return None
+    what = "version %s" % version if version is not None else "the package"
+    return InstalledNotStarting(
+        "the bridge accepted and installed %s, but does not start it: it "
+        "returned to its update receiver and now refuses the same package as "
+        "installed. A newer package is needed; sending this one again "
+        "changes nothing" % what, error.report)
 
 
 class BridgeFault(UpdateError):
@@ -851,43 +907,149 @@ def _serve(port, server: _PackageServer, clock, errors: tuple) -> None:
 
 # ---- entering update mode and watching USB ----------------------------------
 
-def _keep_input_on_open(serial_class):
-    """``serial_class`` without the input flush at the end of open().
+def _make_raw(descriptor: int) -> None:
+    """The tty raw: no echo, no line editing, no signals, no input or output
+    translation. pyserial sets the speed and the rest right after."""
+    iflag, oflag, cflag, lflag, ispeed, ospeed, cc = \
+        termios.tcgetattr(descriptor)
+    for name in ("IGNBRK", "BRKINT", "PARMRK", "ISTRIP", "INLCR", "IGNCR",
+                 "ICRNL", "IXON", "IXOFF", "IXANY", "IUCLC", "INPCK"):
+        iflag &= ~getattr(termios, name, 0)
+    oflag &= ~termios.OPOST
+    for name in ("ECHO", "ECHONL", "ECHOE", "ECHOK", "ECHOCTL", "ECHOKE",
+                 "ICANON", "ISIG", "IEXTEN"):
+        lflag &= ~getattr(termios, name, 0)
+    cflag |= termios.CREAD | termios.CLOCAL
+    cc = list(cc)
+    cc[termios.VMIN] = 0
+    cc[termios.VTIME] = 0
+    termios.tcsetattr(descriptor, termios.TCSANOW,
+                      [iflag, oflag, cflag, lflag, ispeed, ospeed, cc])
 
-    Opening the receiver's port raises DTR, which tells the boot a host is
-    ready, and the boot answers at once with its first request. pyserial's
-    POSIX open() raises DTR and only then flushes input, which could discard
-    that request and leave the boot waiting for its I/O timeout. Nothing stale
-    can be queued: the CDC driver stops reading while the port is closed."""
-    if not hasattr(serial_class, "_reset_input_buffer"):
+
+def raw_first(serial_class, error_class=OSError, *, flush: bool):
+    """``serial_class`` (pyserial's POSIX Serial) with an open() that makes
+    the tty raw the moment it is open, before anything else.
+
+    Opening the port raises DTR, and a bridge answers within a fraction of a
+    millisecond: its roster (the application) or its first request (the
+    boot's receiver). pyserial's own open() reaches raw mode only later, and
+    a tty is cooked until then: the line discipline turns 0x04 into a line
+    end and echoes what arrives back to the bridge. So the port is opened
+    with O_NONBLOCK, made raw at once, and handed to pyserial's configuration
+    without opening it again (a second open would pulse DTR, which bridge 60
+    takes as a host that opened its port and said nothing).
+
+    ``flush`` then discards what came in before raw mode: right for the
+    application, which announces its roster again every second while the
+    host is silent; wrong for the boot's receiver, whose first request is
+    not repeated. Any other ``serial_class`` (a test double, another
+    platform) is returned as it is.
+
+    With ``exclusive=True`` the port's lock is taken first, as pyserial
+    itself does: a port another program holds (the relay) is refused before
+    its settings change or its unread input is discarded, since both belong
+    to the tty that program reads, not to this handle."""
+    needed = ("_reconfigure_port", "_update_dtr_state", "_update_rts_state")
+    if termios is None or not all(hasattr(serial_class, name)
+                                  for name in needed):
         return serial_class
 
-    class KeepInputOnOpen(serial_class):
-        _opening = False
-
+    class RawFirst(serial_class):
         def open(self):
-            self._opening = True
+            if self._port is None:
+                raise error_class("Port must be configured before it can "
+                                  "be used.")
+            if self.is_open:
+                raise error_class("Port is already open.")
+            self.fd = None
             try:
-                super().open()
-            finally:
-                self._opening = False
+                descriptor = os.open(self.portstr, os.O_RDWR | os.O_NOCTTY |
+                                     os.O_NONBLOCK)
+            except OSError as error:
+                raise error_class(error.errno, "could not open port %s: %s"
+                                  % (self._port, error)) from error
+            try:
+                if getattr(self, "_exclusive", None):
+                    try:
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as error:
+                        raise error_class(
+                            error.errno, "could not exclusively lock port "
+                            "%s: %s" % (self._port, error)) from error
+                _make_raw(descriptor)
+                if flush:
+                    termios.tcflush(descriptor, termios.TCIFLUSH)
+            except BaseException:
+                os.close(descriptor)
+                raise
+            self.fd = descriptor
+            self.pipe_abort_read_r = self.pipe_abort_read_w = None
+            self.pipe_abort_write_r = self.pipe_abort_write_w = None
+            try:
+                self._reconfigure_port(force_update=True)
+                try:
+                    if not self._dsrdtr:
+                        self._update_dtr_state()
+                    if not self._rtscts:
+                        self._update_rts_state()
+                except OSError as error:
+                    if error.errno not in (errno.EINVAL, errno.ENOTTY):
+                        raise
+                # No input flush here: the tty has been raw since the open,
+                # so what is queued now is the bridge's own bytes.
+                self.pipe_abort_read_r, self.pipe_abort_read_w = os.pipe()
+                self.pipe_abort_write_r, self.pipe_abort_write_w = os.pipe()
+                fcntl.fcntl(self.pipe_abort_read_r, fcntl.F_SETFL,
+                            os.O_NONBLOCK)
+                fcntl.fcntl(self.pipe_abort_write_r, fcntl.F_SETFL,
+                            os.O_NONBLOCK)
+            except BaseException:
+                for name in ("pipe_abort_read_r", "pipe_abort_read_w",
+                             "pipe_abort_write_r", "pipe_abort_write_w"):
+                    extra = getattr(self, name, None)
+                    if extra is not None:
+                        try:
+                            os.close(extra)
+                        except OSError:
+                            pass
+                        setattr(self, name, None)
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+                self.fd = None
+                raise
+            self.is_open = True
 
-        def _reset_input_buffer(self):
-            if not self._opening:
-                super()._reset_input_buffer()
+    return RawFirst
 
-    return KeepInputOnOpen
+
+def _serial_error_class(module):
+    extra = getattr(module, "SerialException", None)
+    return extra if isinstance(extra, type) and \
+        issubclass(extra, BaseException) else OSError
 
 
 def _open_receiver_port(module, device: str):
-    return _keep_input_on_open(module.Serial)(
-        device, 115200, timeout=0.25, write_timeout=5, exclusive=True)
+    # The boot's first request comes as DTR rises and is not repeated: kept.
+    return raw_first(module.Serial, _serial_error_class(module),
+                     flush=False)(device, 115200, timeout=0.25,
+                                  write_timeout=5, exclusive=True)
 
 
 def _touch(module, device: str, sleep, errors: tuple) -> None:
-    """The 1200-baud touch: 1200 baud, then DTR dropped."""
+    """The 1200-baud touch: 1200 baud, then DTR dropped.
+
+    The port is opened exclusively: DTR and the speed belong to the tty, so
+    a touch next to the relay's open handle would lower DTR under the relay
+    and end its session with the bridge even when the bridge refuses the
+    touch. While the relay (or anything else) holds the port the touch is
+    refused as "port-in-use" with nothing changed."""
     try:
-        port = module.Serial(device, 1200, timeout=0.25, write_timeout=1)
+        port = raw_first(module.Serial, _serial_error_class(module),
+                         flush=True)(device, 1200, timeout=0.25,
+                                     write_timeout=1, exclusive=True)
     except errors as error:
         raise UpdateError(
             "could not open %s to ask the bridge to enter update mode (%s). "
@@ -1194,8 +1356,9 @@ def update_bridge(data: bytes, *, serial_number: str | None = None,
             reason_code="unverified")
 
     notify("restarting", 0, 1)
+    returning = max(enumeration_timeout, ACCEPTED_RETURN_S)
     final = _observe(module, receiver, identities, known, sysfs_root, clock,
-                     sleep, disconnect_timeout, enumeration_timeout)
+                     sleep, disconnect_timeout, returning)
     finished = clock()
     report["final_state"] = final.state if final else "unknown"
     report["durations"] = {
@@ -1218,11 +1381,15 @@ def update_bridge(data: bytes, *, serial_number: str | None = None,
         raise BridgeNotFound(
             "the bridge accepted the package but did not reappear on USB "
             "within %g s; reconnect its USB cable and check it"
-            % enumeration_timeout, report, reason_code="did-not-return")
+            % returning, report, reason_code="did-not-return")
     if final.state == STATE_RECEIVER:
+        # The boot does not say which version it installed: a new image
+        # that does not start (the bridge then offers its update receiver
+        # again by itself) looks the same as an install that did not finish.
         raise TransferInterrupted(
             "the bridge accepted the package but came back in its update "
-            "receiver, so the install did not finish. Run the update again",
+            "receiver: either the install did not finish, or the new "
+            "firmware does not start. Running the update again is safe",
             report, STATE_RECEIVER, reason_code="not-finished")
     notify("restarting", 1, 1)
     notify("done", 1, 1)

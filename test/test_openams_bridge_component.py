@@ -436,44 +436,273 @@ class RelayAfterUpdateTests(ComponentCase):
         self.assertEqual(self.klippy.restarts, [])
 
 
-class StoppedAtStartTests(ComponentCase):
-    """Klipper restarted (an OpenAMS update) while an AMS kept the bridge's
-    stop: one FIRMWARE_RESTART, only for an MCU on a bridge port."""
+class ScriptKlippy(FakeKlippy):
+    """Klipper's printer.info as the test sets it; each FIRMWARE_RESTART
+    moves to the next scripted state (ready when none is left)."""
+
+    def __init__(self):
+        super().__init__()
+        self.info = {"state": "ready", "state_message": "Printer is ready"}
+        self.after = []
+        self.gcode = []
+
+    async def get_klippy_info(self):
+        return dict(self.info)
+
+    async def do_restart(self, gcode):
+        self.restarts.append(gcode)
+        self.info = self.after.pop(0) if self.after else {
+            "state": "ready", "state_message": "Printer is ready"}
+
+    async def run_gcode(self, script):
+        self.gcode.append(script)
+
+
+class KlipperRecoveryTests(ComponentCase):
+    """Klipper stopped by the bridge after a Klipper restart ("config as it
+    is shutdown") or a relay restart ("Lost communication"): the clearing
+    FIRMWARE_RESTART at once, only for an MCU on a bridge port, never on a
+    lost port during a print, and a loop guard that stops a real loop."""
 
     def setUp(self):
         super().setUp()
+        self.klippy = ScriptKlippy()
+        self.server.klippy = self.klippy
+        self.server.warnings = {}
+        self.server.add_warning = lambda text, warn_id=None, log=True: \
+            self.server.warnings.__setitem__(warn_id, text)
+        self.server.remove_warning = lambda warn_id: \
+            self.server.warnings.pop(warn_id, None)
         self.config_dir = self.run_dir / "config"
         self.config_dir.mkdir()
         (self.config_dir / "oams.cfg").write_text(
             "[mcu ams2]\nserial: /dev/oams/0a1b2c3d4e5f\n\n[mcu]\n"
-            "serial: /dev/serial/by-id/usb-Klipper\n")
+            "serial: /dev/serial/by-id/usb-Klipper\n\n[mcu ebb36]\n"
+            "canbus_uuid: f75ae74f839d\n")
+        self.relay(running=True, online=True)
+        for name, value in (("LOST_PORT_WAIT_SECONDS", 0.05),):
+            patcher = mock.patch.object(bridge_component, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
-    def stopped(self, mcu):
-        self.klippy.before_restart = {
-            "state": "error", "config_file": str(self.config_dir /
-                                                 "printer.cfg"),
-            "state_message": "Can not update MCU '%s' config as it is "
-                             "shutdown\nOnce the underlying issue" % mcu}
-        return self.loop.run_until_complete(
-            self.component.check_stopped_at_start())
+    def relay(self, running, online):
+        (self.run_dir / "status.json").write_text(json.dumps({
+            "state": "running" if running else "connecting",
+            "units": [{"uid": "0a1b2c3d4e5f", "online": online,
+                       "path": "/dev/oams/0a1b2c3d4e5f"}]}))
 
-    def test_a_bridge_unit_gets_one_restart(self):
-        self.assertEqual(self.stopped("ams2"), "ready")
+    def stop(self, kind, mcu="ams2"):
+        cfg = str(self.config_dir / "printer.cfg")
+        if kind == "at-start":
+            return {"state": "error", "config_file": cfg,
+                    "state_message": "Can not update MCU '%s' config as it "
+                                     "is shutdown\nOnce the underlying issue"
+                                     % mcu}
+        return {"state": "shutdown", "config_file": cfg,
+                "state_message": "Lost communication with MCU '%s'\nOnce "
+                                 "the underlying issue" % mcu}
+
+    def check(self):
+        return self.loop.run_until_complete(self.component.check_klipper())
+
+    def console(self):
+        return [args[0] for event, args in self.server.events
+                if event == "server:gcode_response"]
+
+    def test_a_klipper_restart_is_cleared_at_once_and_explained(self):
+        self.klippy.info = self.stop("at-start")
+        self.assertEqual(self.check(), "ready")
         self.assertEqual(self.klippy.restarts, ["FIRMWARE_RESTART"])
-        self.klippy.restarts.clear()
-        self.assertIsNone(self.stopped("ams2"), "not again within 10 min")
+        self.assertEqual(self.console(), [
+            "// OpenAMS restarted Klipper (FIRMWARE_RESTART) after: Can not "
+            "update MCU 'ams2' config as it is shutdown"])
+        self.assertEqual(self.klippy.gcode, [])     # no Klipper section needed
+        self.assertEqual(self.component.last_recovery["result"], "ready")
+        self.assertEqual(self.component.last_recovery["reason"],
+                         "Can not update MCU 'ams2' config as it is shutdown")
+        self.assertEqual(self.check(), "ready")     # nothing more
+        self.assertEqual(len(self.klippy.restarts), 1)
+
+    def test_a_user_restarting_klipper_twice_recovers_both_times(self):
+        for attempt in (1, 2, 3):
+            self.klippy.info = self.stop("at-start")
+            self.assertEqual(self.check(), "ready", attempt)
+        self.assertEqual(len(self.klippy.restarts), 3)
+        self.assertEqual(self.server.warnings, {})
+
+    def test_a_relay_restart_is_cleared_once_the_unit_is_back(self):
+        self.relay(running=False, online=False)
+        self.klippy.info = self.stop("lost")
+        self.assertEqual(self.check(), "waiting")
+        self.assertEqual(self.klippy.restarts, [])
+        self.relay(running=True, online=True)
+        # After the restart Klipper finds the AMS still stopped: one more.
+        self.klippy.after = [self.stop("at-start")]
+        self.assertEqual(self.check(), "error")
+        self.assertEqual(self.check(), "ready")
+        self.assertEqual(len(self.klippy.restarts), 2)
+        # The console names the first stop, the relay's, not the one met on
+        # the way back.
+        self.assertEqual(len(self.console()), 1)
+        self.assertIn("after: Lost communication with MCU 'ams2'",
+                      self.console()[0])
+        self.assertEqual(self.component.last_recovery["kind"], "lost")
+        self.assertEqual(self.component.last_recovery["restarts"], 2)
+        self.assertEqual(self.component.last_recovery["result"], "ready")
+
+    def test_a_real_loop_stops_after_three_and_warns(self):
+        self.klippy.info = self.stop("at-start")
+        self.klippy.after = [self.stop("at-start")] * 10
+        results = [self.check() for _ in range(5)]
+        self.assertEqual(results, ["error", "error", "error", "given-up",
+                                   "given-up"])
+        self.assertEqual(len(self.klippy.restarts), 3)
+        warning = self.server.warnings[bridge_component.RECOVERY_WARNING_ID]
+        self.assertIn("keeps stopping after automatic restarts", warning)
+        self.assertIn("Can not update MCU 'ams2' config as it is shutdown",
+                      warning)
+        self.assertIn("run FIRMWARE_RESTART", warning)
+        # The user clears it: the warning goes and the guard starts over.
+        self.klippy.info = {"state": "ready", "state_message": ""}
+        self.assertEqual(self.check(), "ready")
+        self.assertEqual(self.server.warnings, {})
+        self.klippy.info = self.stop("at-start")
+        self.klippy.after = []
+        self.assertEqual(self.check(), "ready")
+        self.assertEqual(len(self.klippy.restarts), 4)
+
+    def test_an_mcu_not_on_a_bridge_port_is_left_alone(self):
+        for mcu in ("mcu", "ebb36", "beacon"):
+            for kind in ("at-start", "lost"):
+                self.klippy.info = self.stop(kind, mcu)
+                self.assertIsNone(self.check(), (mcu, kind))
         self.assertEqual(self.klippy.restarts, [])
 
-    def test_another_mcu_is_left_to_the_user(self):
-        self.assertIsNone(self.stopped("mcu"))
+    def test_a_lost_port_during_a_print_is_left_to_the_user(self):
+        self.klippy.state = "printing"
+        self.klippy.info = {"state": "ready", "state_message": ""}
+        self.assertEqual(self.check(), "ready")     # print state noted
+        self.klippy.info = self.stop("lost")
+        self.assertEqual(self.check(), "printing")
+        self.assertEqual(self.check(), "printing")
         self.assertEqual(self.klippy.restarts, [])
+        self.assertEqual(self.console(), [])
+
+    def test_a_restart_at_start_is_cleared_even_after_a_print(self):
+        # A new Klipper session: no print runs in it yet.
+        self.klippy.state = "printing"
+        self.klippy.info = {"state": "ready", "state_message": ""}
+        self.check()
+        self.klippy.state = "standby"
+        self.klippy.info = self.stop("at-start")
+        self.assertEqual(self.check(), "ready")
+        self.assertEqual(self.klippy.restarts, ["FIRMWARE_RESTART"])
+
+    def test_a_print_seen_only_at_decision_time_still_blocks(self):
+        # The print started after the last ready read: print_stats, read
+        # now, says printing or paused (a shutdown pauses an SD print).
+        for state in ("printing", "paused"):
+            self.klippy.state = state
+            self.component.print_state = "standby"
+            self.klippy.info = self.stop("lost")
+            self.assertEqual(self.check(), "printing", state)
+        # An "error" may be this print's end (its command in flight failed
+        # at the shutdown), with nothing read before or a print that started
+        # inside the 2 s: it blocks too...
+        self.klippy.state = "error"
+        for before in (None, "standby", "complete"):
+            self.component.print_state = before
+            self.assertEqual(self.check(), "printing", before)
+        self.assertEqual(self.klippy.restarts, [])
+        # ...but not an old print's error seen while Klipper was ready.
+        self.component.print_state = "error"
+        self.component.recovery_note = None
+        self.assertEqual(self.check(), "ready")
+        self.assertEqual(len(self.klippy.restarts), 1)
+
+    def test_a_failed_print_state_read_keeps_what_was_known(self):
+        self.klippy.state = "printing"
+        self.klippy.info = {"state": "ready", "state_message": ""}
+        self.check()
+
+        async def broken(objects):
+            raise RuntimeError("no answer")
+        self.klippy.query_objects = broken
+        self.check()
+        self.assertEqual(self.component.print_state, "printing")
+        self.klippy.info = self.stop("lost")
+        self.assertEqual(self.check(), "printing")
+        self.assertEqual(self.klippy.restarts, [])
+
+    def test_a_restart_during_the_wait_for_the_unit_is_not_repeated(self):
+        # The user runs FIRMWARE_RESTART while the relay comes back: the
+        # automatic one must not land on the ready Klipper.
+        self.relay(running=False, online=False)
+        self.klippy.info = self.stop("lost")
+        component = self.component
+        original = component._unit_back
+
+        async def back_after_user_restart(uid):
+            self.klippy.info = {"state": "ready", "state_message": ""}
+            self.relay(running=True, online=True)
+            return await original(uid)
+        component._unit_back = back_after_user_restart
+        self.assertEqual(self.check(), "changed")
+        self.assertEqual(self.klippy.restarts, [])
+        # A bridge update that started meanwhile: no restart either.
+        self.klippy.info = self.stop("lost")
+
+        async def back_during_update(uid):
+            component.update_task = self.loop.create_future()
+            return True
+        component._unit_back = back_during_update
+        self.assertEqual(self.check(), "busy")
+        self.assertEqual(self.klippy.restarts, [])
+
+    def test_a_port_that_keeps_dropping_is_a_loop_too(self):
+        # Each restart reaches ready, then the port drops again.
+        results = []
+        for cycle in range(8):
+            self.klippy.info = self.stop("lost")
+            results.append(self.check())
+        self.assertEqual(results, ["ready"] * 6 + ["given-up"] * 2)
+        self.assertEqual(len(self.klippy.restarts), 6)
+        self.assertIn(bridge_component.RECOVERY_WARNING_ID,
+                      self.server.warnings)
+        # The user fixes it and brings Klipper back: the guard starts over.
+        self.klippy.info = {"state": "ready", "state_message": ""}
+        self.assertEqual(self.check(), "ready")
+        self.assertEqual(self.server.warnings, {})
+        self.klippy.info = self.stop("lost")
+        self.assertEqual(self.check(), "ready")
+        self.assertEqual(len(self.klippy.restarts), 7)
 
     def test_other_errors_are_left_alone(self):
-        self.klippy.before_restart = {"state": "error",
-                                      "state_message": "Option 'x' missing"}
-        self.assertIsNone(self.loop.run_until_complete(
-            self.component.check_stopped_at_start()))
+        for info in ({"state": "error", "state_message": "Option 'x' missing"},
+                     {"state": "shutdown",
+                      "state_message": "MCU 'ams2' shutdown: Timer too close"},
+                     {"state": "startup", "state_message": ""}):
+            self.klippy.info = dict(info, config_file=str(
+                self.config_dir / "printer.cfg"))
+            self.assertIn(self.check(), (None, "startup"))
         self.assertEqual(self.klippy.restarts, [])
+
+    def test_not_while_the_component_restarts_klipper_itself(self):
+        self.klippy.info = self.stop("at-start")
+        self.component.own_restart = True
+        self.assertEqual(self.check(), "busy")
+        self.component.own_restart = False
+        self.component.update_task = self.loop.create_future()
+        self.assertEqual(self.check(), "busy")
+        self.assertEqual(self.klippy.restarts, [])
+
+    def test_the_status_reports_the_last_recovery(self):
+        self.klippy.info = self.stop("at-start")
+        self.check()
+        status = self.loop.run_until_complete(
+            self.component._handle_status(None))
+        self.assertEqual(status["recovery"]["mcu"], "ams2")
+        self.assertEqual(status["recovery"]["kind"], "at-start")
 
 
 class UpdateEntryFixTests(ComponentCase):

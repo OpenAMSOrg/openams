@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -44,6 +45,8 @@ from cortex_bridge import firmware as bridge_firmware  # noqa: E402
 from cortex_bridge import moonraker_asvc  # noqa: E402
 from cortex_bridge import moonraker_conf  # noqa: E402
 from cortex_bridge import reconnect  # noqa: E402
+from cortex_bridge import rescue  # noqa: E402
+from cortex_bridge import unit_lock  # noqa: E402
 from cortex_bridge import update_messages  # noqa: E402
 
 OPENAMS_DIR = Path(__file__).resolve().parents[1]
@@ -181,12 +184,13 @@ def printer_state(url: str):
         .get("print_stats", {}).get("state")
 
 
-def printer_activity(url: str):
+def printer_activity(url: str, timeout: float = 5.0):
     """(print_stats state, idle_timeout state) through Moonraker; (None,
-    None) while it does not answer. idle_timeout reads "Printing" while any
-    G-code moves the printer, a print or not."""
+    None) while it does not answer within ``timeout`` seconds. idle_timeout
+    reads "Printing" while any G-code moves the printer, a print or not."""
     try:
-        data = moonraker(url, "/printer/objects/query?print_stats&idle_timeout")
+        data = moonraker(url, "/printer/objects/query?print_stats&idle_timeout",
+                         timeout=timeout)
     except (OSError, ValueError, urllib.error.URLError):
         return None, None
     status = data.get("result", {}).get("status", {})
@@ -385,6 +389,11 @@ def status_lines(facts: dict) -> list:
         if not message.startswith(state):
             message = ("%s %s" % (state, message)).strip()
         lines.append("  Last update: %s" % message)
+    # Bridge 60 rescue: firmware installed on an update receiver nobody asked
+    # for (cortex_bridge.relay check_rescue).
+    rescue_state = relay.get("rescue")
+    if rescue_state and rescue_state.get("message"):
+        lines.append("  Rescue:      %s" % rescue_state["message"])
     lines.append("  Klipper:     %s" % facts["klipper_service"])
     return lines
 
@@ -928,6 +937,37 @@ def relay_running(run_dir: Path) -> bool:
     return True
 
 
+def relay_unreachable(run_dir: Path):
+    """The relay's user when its control socket is there but this user may
+    not connect to it (the relay runs as another user, and this user is not
+    in its group); None otherwise. Such a user cannot ask the relay to
+    install, and the relay holds the bridge's port, so it is told whom to
+    run as instead of failing on the busy port (H-17). A socket left by a
+    relay that has died also refuses this user before it would refuse the
+    connection, hence "belongs to" in the message; the advice (that user,
+    or sudo) is right either way."""
+    path = run_dir / "control.sock"
+    try:
+        owner = path.stat().st_uid
+    except OSError:
+        return None
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2)
+        try:
+            sock.connect(str(path))
+        except PermissionError:
+            pass
+        except OSError:
+            return None
+        else:
+            return None
+    try:
+        import pwd
+        return pwd.getpwuid(owner).pw_name
+    except (ImportError, KeyError):
+        return "uid %d" % owner
+
+
 def installed_firmware(run_dir: Path, *, wait: float = RELAY_ANSWER_WAIT,
                        direct: bool = True, sleep=time.sleep,
                        clock=time.monotonic) -> dict:
@@ -1038,8 +1078,8 @@ def cmd_version(args) -> int:
             report["latest"], " (released %s)" % report["latest_released"]
             if report["latest_released"] else "")
     if found["usb"] == "receiver":
-        print("  Installed:  none: the bridge is waiting for firmware (an "
-              "update did not finish)")
+        print("  Installed:  unknown: the bridge is waiting for firmware (an "
+              "update did not finish, or its firmware does not start)")
         print("  Newest:     %s" % newest)
         print("Run `cortex-bridge.py update` to install it.")
         return 1
@@ -1543,13 +1583,59 @@ def confirm_installed(version: int, firmware) -> int:
     return 0
 
 
+# `update` exits with this when the bridge installed the firmware but does
+# not start it (updater.InstalledNotStarting); 130 after Ctrl-C (SIGINT),
+# 143 after SIGTERM.
+EXIT_NOT_STARTING = 3
+EXIT_INTERRUPTED = 130
+EXIT_TERMINATED = 143
+
+
+class UpdateTerminated(BaseException):
+    """SIGTERM during `update`: unwinds like Ctrl-C (finally blocks release
+    the lock and the ports), never caught by an ``except Exception``."""
+
+
+def _terminate(signum, frame):
+    # A second SIGTERM ends the command at once.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    raise UpdateTerminated()
+
+
+STOPS = (KeyboardInterrupt, UpdateTerminated)
+
+
+def interrupted(phase, stop=None) -> int:
+    """What stopping an update (Ctrl-C, or SIGTERM: ``stop``) left, from
+    the last phase the updater reported, and that running it again is safe.
+    Returns the exit code: 130 for Ctrl-C, 143 for SIGTERM."""
+    if phase in ("writing",):
+        where = ("while the bridge was writing the firmware: it stays in "
+                 "update mode until an update completes")
+    elif phase in ("restarting", "done"):
+        where = ("after the bridge had written the firmware: it is "
+                 "restarting; check it with `cortex-bridge.py version`")
+    elif phase is None:
+        where = "before anything was sent to the bridge"
+    else:
+        where = ("before the bridge wrote anything: it keeps the firmware it "
+                 "had (if it is in update mode, it waits there for up to 30 "
+                 "seconds)")
+    print("\nUpdate stopped %s. Running the update again is safe." % where,
+          file=sys.stderr)
+    return EXIT_TERMINATED if isinstance(stop, UpdateTerminated) \
+        else EXIT_INTERRUPTED
+
+
 def update_direct(package_path: Path, version: int, running) -> int:
     """Install a package with no relay running: this process opens the
     bridge's port itself (python3 and pyserial are all it needs)."""
     from . import updater
     shown = [None]
+    phase_seen = [None]
 
     def progress(phase, done, total):
+        phase_seen[0] = phase
         # One line per phase, then every 10 %.
         step = (phase, 10 * done // total if total else 0)
         if step == shown[0]:
@@ -1584,6 +1670,8 @@ def update_direct(package_path: Path, version: int, running) -> int:
                                                   progress=progress,
                                                   on_retry=repeating,
                                                   confirm_version=running_version)
+    except STOPS as stop:
+        return interrupted(phase_seen[0], stop)
     except OSError as exc:
         print_failure(update_messages.explain("OSError", detail=str(exc),
                                               running=running,
@@ -1618,7 +1706,189 @@ def wait_for_firmware(run_dir: Path, seconds: float):
         time.sleep(1.0)
 
 
+def update_wait(args, package_path: Path, version: int,
+                printing=None) -> int:
+    """`update --wait`: hold the bridge's lock, wait for its update receiver
+    and install the moment it appears (cortex_bridge.rescue)."""
+    from . import updater
+    run_dir = Path(args.run_dir)
+    wait_s = max(1.0, float(args.wait))
+    print("This waits up to %s for the bridge's update receiver and installs "
+          "Cortex Bridge firmware version %d the moment it appears. While it "
+          "waits the relay lets go of the bridge, so Klipper loses its AMS "
+          "until it has finished." % (_duration(wait_s), version))
+    if printing:
+        print("The printer is %s (--force): that print loses its AMS now."
+              % printing)
+    # Units a relay here served: a second bridge may be the broken one,
+    # out of sight between its update windows.
+    known = rescue.known_units(rescue.state_dirs())
+    served = unit_lock.unit_key(((read_status(run_dir) or {}).get("bridge")
+                                 or {}).get("serial"))
+    if served:
+        known.add(served)
+    if not confirm("Continue?", args.yes):
+        print("Cancelled.")
+        return 1
+    shown = [None]
+    phase_seen = [None]
+
+    def progress(phase, done, total):
+        phase_seen[0] = phase
+        step = (phase, 10 * done // total if total else 0)
+        if step == shown[0]:
+            return
+        shown[0] = step
+        text = PHASE_TEXT.get(phase, phase)
+        if total:
+            text += " (%d%%)" % (100 * done // total)
+        print("  " + text, flush=True)
+
+    def say(text):
+        print(text, flush=True)
+
+    try:
+        outcome = rescue.wait_and_update(
+            package_path.read_bytes(), updater=updater,
+            serial_number=args.serial, wait_s=wait_s, say=say,
+            progress=progress, known=known)
+    except STOPS as stop:
+        return interrupted(phase_seen[0], stop)
+    except OSError as exc:
+        print_failure(update_messages.explain("OSError", detail=str(exc),
+                                              package=version))
+        return 1
+    except updater.UpdateError as exc:
+        print_failure(update_messages.explain_exception(exc, package=version),
+                      update_messages.technical_detail(type(exc).__name__,
+                                                       str(exc)))
+        return 1
+    if outcome.report is not None:
+        report = outcome.report
+        print("Installed firmware version %s on bridge %s."
+              % (report["version"], report.get("serial_number", "")))
+        if relay_running(run_dir):
+            # The relay is back on the bridge: let the AMS come back, then
+            # restart Klipper, which lost them while this waited.
+            code = confirm_installed(int(report["version"]),
+                                     wait_for_firmware(run_dir, 60.0))
+            config_dir = Path(args.config_dir)
+            expected = reconnect.expected_uids(read_status(run_dir),
+                                               configured_uids(config_dir))
+            wait_units_back(run_dir, expected,
+                            labels=unit_labels(config_dir),
+                            settle=0.0 if expected else 5.0)
+            if not args.no_restart:
+                restart_klipper(args.moonraker,
+                                why=" to reconnect to the AMS units")
+            return code
+        device = report.get("device")
+        if not device:
+            return 0
+        try:
+            firmware = bridge_info.query_direct(device)
+        except Exception:  # noqa: BLE001 - the install itself succeeded
+            firmware = None
+        return confirm_installed(int(report["version"]), firmware)
+    if outcome.error is not None:
+        exc = outcome.error
+        print_failure(update_messages.explain_exception(exc, package=version),
+                      update_messages.technical_detail(type(exc).__name__,
+                                                       str(exc)))
+        if isinstance(exc, updater.InstalledNotStarting):
+            return EXIT_NOT_STARTING
+        return 1
+    if outcome.unverified:
+        print("The bridge accepted firmware version %d and runs again, but "
+              "its version could not be read (it was not interrupted to find "
+              "out). Check it with `cortex-bridge.py version`." % version)
+        return 0
+    print("No update receiver appeared within %s. Unplug the bridge's USB "
+          "cable, plug it back in and run this again; if it still does not "
+          "appear, run `cortex-bridge.py support` and send support the "
+          "report." % _duration(wait_s), file=sys.stderr)
+    return 1
+
+
+def cmd_forget_refusals(args) -> int:
+    """Forget the firmware the bridges' boots refused (all bridges, or one),
+    so the relay may install it again at once: after a repair, for example.
+    With --served, also which bridge the relay last served (after a bridge
+    was replaced). Says where it looked."""
+    looked, failed = [], []
+    cleared = served = 0
+    for directory in rescue.state_dirs():
+        try:
+            os.stat(directory)
+        except PermissionError:
+            # A directory this user may not even look into (a parent of it
+            # is private) is someone else's, not absent.
+            looked.append("%s (not this user's)" % directory)
+            failed.append(directory)
+            continue
+        except OSError:
+            pass
+        if not os.path.isdir(directory):
+            looked.append("%s (nothing there)" % directory)
+            continue
+        if not os.access(directory, os.R_OK | os.W_OK | os.X_OK):
+            looked.append("%s (not this user's)" % directory)
+            failed.append(directory)
+            continue
+        path = os.path.join(directory, rescue.STATE_FILE)
+        if os.path.exists(path):
+            memory = rescue.RejectionMemory(path)
+            count = memory.forget_unit(args.serial)
+            if memory.problem:
+                looked.append("%s (%s)" % (directory, memory.problem))
+                failed.append(directory)
+                continue
+            cleared += count
+        if args.served:
+            served += rescue.forget_served(directory, args.serial)
+        looked.append(directory)
+    print("Looked in: %s." % ", ".join(looked))
+    if failed:
+        print("Could not forget anything in %s: run it as the relay's user or "
+              "with sudo." % ", ".join(failed), file=sys.stderr)
+        return 1
+    which = " for bridge %s" % args.serial if args.serial else ""
+    if cleared:
+        print("Forgot %d refused firmware package%s%s: the relay may install "
+              "the bundled firmware again the next time the bridge offers its "
+              "update mode." % (cleared, "" if cleared == 1 else "s", which))
+    else:
+        print("No refused bridge firmware is remembered%s." % which)
+    if args.served:
+        print("Forgot %d served bridge%s%s: the relay takes the next bridge "
+              "it finds." % (served, "" if served == 1 else "s", which)
+              if served else "No served bridge is remembered%s." % which)
+    return 0
+
+
 def cmd_update(args) -> int:
+    """`update`, stoppable at every wait: Ctrl-C (SIGINT) and SIGTERM both
+    say where the update stopped, release the lock and the ports, and exit
+    with 130 or 143. SIGINT keeps whatever this process was given: a shell
+    without job control starts background commands with it ignored on
+    purpose, so a Ctrl-C meant for the foreground does not stop them; stop
+    such a command with SIGTERM."""
+    try:
+        previous = signal.signal(signal.SIGTERM, _terminate)
+    except ValueError:              # not the main thread: leave it alone
+        previous = None
+    try:
+        return update_command(args)
+    except STOPS as stop:
+        # Stopped outside the install itself (the lock wait, the checks
+        # before it): nothing was sent to the bridge.
+        return interrupted(None, stop)
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def update_command(args) -> int:
     from . import updater
     run_dir = Path(args.run_dir)
     if args.file:
@@ -1647,13 +1917,29 @@ def cmd_update(args) -> int:
     version = int(info["version"])
 
     state, idle = printer_activity(args.moonraker)
-    if state in ("printing", "paused"):
-        print_failure(update_messages.explain("PrinterBusy", detail=state))
+    waiting = getattr(args, "wait", None) is not None
+    # `--wait --force` is for a bridge that does not work while a print is
+    # still on; --yes never skips this.
+    forced = waiting and getattr(args, "force", False)
+    busy = state if state in ("printing", "paused") else \
+        "running G-code (idle_timeout: Printing)" if idle == "Printing" \
+        else None
+    if busy is not None and not forced:
+        print_failure(update_messages.explain("PrinterBusy", detail=busy))
+        if waiting:
+            print("While `update --wait` waits, the relay lets go of the "
+                  "bridge and the print loses its AMS. If the bridge is not "
+                  "working anyway, add --force.", file=sys.stderr)
         return 1
-    if idle == "Printing":
-        print_failure(update_messages.explain(
-            "PrinterBusy", detail="running G-code (idle_timeout: Printing)"))
+    # A relay this user may not reach holds the bridge's port and would take
+    # it back after an install, before this command's direct follow-up; so
+    # with or without --wait such a user is told whom to run as (H-17).
+    other = None if relay_running(run_dir) else relay_unreachable(run_dir)
+    if other is not None:
+        print_failure(update_messages.explain("RelayOtherUser", detail=other))
         return 1
+    if waiting:
+        return update_wait(args, package_path, version, printing=busy)
 
     # With the relay running it owns the bridge's port and installs the
     # package; without it this command talks to the bridge itself.
@@ -1698,7 +1984,22 @@ def cmd_update(args) -> int:
         print("Cancelled.")
         return 1
     if not relayed:
-        return update_direct(package_path, version, running)
+        # No relay: this process reaches the bridge itself, holding its lock
+        # so that no other update (or a relay started meanwhile) competes.
+        lock = unit_lock.UnitLock(unit_lock.unit_key(found.get("serial")))
+        # The relay holds the lock for an instant twice a second to see
+        # whether someone else does: only a lock still held is an update.
+        if not lock.acquire(timeout=rescue.LOCK_PROBE_S):
+            print("Another update is running on this bridge; waiting for it "
+                  "to finish.", flush=True)
+            if not lock.acquire(timeout=rescue.WAIT_DEFAULT_S):
+                print_failure(update_messages.explain(
+                    "UpdateError", reason_code="locked"))
+                return 1
+        try:
+            return update_direct(package_path, version, running)
+        finally:
+            lock.release()
     # The units to wait for once the bridge is back: all that run now.
     expected = reconnect.expected_uids(read_status(run_dir),
                                        configured_uids(Path(args.config_dir)))
@@ -1719,6 +2020,12 @@ def cmd_update(args) -> int:
     job = UpdateJob(args, run_dir, expected, labels)
     try:
         code = job.run(package_path, source, version, running)
+    except STOPS as stop:
+        print("\nStopped waiting. The relay goes on with the update by "
+              "itself; check it with `cortex-bridge.py status`. Running the "
+              "update again is safe once it has finished.", file=sys.stderr)
+        code = EXIT_TERMINATED if isinstance(stop, UpdateTerminated) \
+            else EXIT_INTERRUPTED
     finally:
         job.release_hold()
     if conf["changed"] or asvc["changed"]:
@@ -2293,7 +2600,31 @@ def parser() -> argparse.ArgumentParser:
                         help="do not ask for confirmation")
     update.add_argument("--no-restart", action="store_true",
                         help="do not restart Klipper afterwards")
+    update.add_argument("--wait", nargs="?", type=float, default=None,
+                        const=rescue.WAIT_DEFAULT_S, metavar="SECONDS",
+                        help="wait for the bridge's update receiver and "
+                        "install the moment it appears (default %d s): for a "
+                        "bridge that does not start or that the relay cannot "
+                        "reach (firmware 60 or later offers its receiver by "
+                        "itself). Exits with %d when the bridge installed the "
+                        "firmware but does not start it"
+                        % (rescue.WAIT_DEFAULT_S, EXIT_NOT_STARTING))
+    update.add_argument("--serial", help="the bridge's serial number, when "
+                        "more than one is attached or known")
+    update.add_argument("--force", action="store_true",
+                        help="with --wait: wait even while Klipper prints "
+                        "(the print loses its AMS)")
     update.set_defaults(func=cmd_update)
+
+    forget = commands.add_parser(
+        "forget-refusals", help="forget which bridge firmware the bridges "
+        "refused, so the relay may install it again (after a repair)")
+    forget.add_argument("--serial", help="only this bridge's (application "
+                        "or update-mode serial number)")
+    forget.add_argument("--served", action="store_true",
+                        help="also forget which bridge the relay last "
+                        "served (after replacing a bridge)")
+    forget.set_defaults(func=cmd_forget_refusals)
 
     amsfw = commands.add_parser(
         "ams-firmware", help="the AMS units' own firmware: what they run and "

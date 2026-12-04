@@ -844,5 +844,54 @@ def _raw_public(key):
     return numbers.x.to_bytes(32, "big") + numbers.y.to_bytes(32, "big")
 
 
+class TouchExclusiveTest(unittest.TestCase):
+    """The touch opens the port exclusively. DTR and the speed belong to the
+    tty, not to one handle: a touch next to the relay's open handle lowered
+    DTR under the relay and ended its session with the bridge, even though
+    the bridge refused the touch. A pty stands in for the bridge's tty (it
+    has no DTR, but its lock, settings and input queue behave the same)."""
+
+    def setUp(self):
+        try:
+            import serial
+        except ImportError:                   # pragma: no cover
+            self.skipTest("pyserial is not installed")
+        import termios
+        self.serial = serial
+        self.termios = termios
+        self.master, slave = os.openpty()
+        self.device = os.ttyname(slave)
+        os.close(slave)
+        self.addCleanup(os.close, self.master)
+
+    def touch(self):
+        updater._touch(self.serial, self.device, lambda seconds: None,
+                       updater._serial_errors(self.serial))
+
+    def test_the_touch_is_refused_while_another_program_holds_the_port(self):
+        # The relay's handle: pyserial with exclusive=True (a flock).
+        holder = self.serial.Serial(self.device, 115200, timeout=1,
+                                    exclusive=True)
+        try:
+            settings = self.termios.tcgetattr(holder.fd)
+            os.write(self.master, b"unread")   # bridge bytes not read yet
+            with self.assertRaises(updater.UpdateError) as caught:
+                self.touch()
+            self.assertEqual(caught.exception.reason_code, "port-in-use")
+            self.assertIn("Close every program that uses the port",
+                          str(caught.exception))
+            # Refused before anything changed: the holder's settings and its
+            # unread input are as they were.
+            self.assertEqual(self.termios.tcgetattr(holder.fd), settings)
+            self.assertEqual(holder.read(6), b"unread")
+        finally:
+            holder.close()
+
+    def test_the_touch_runs_on_a_free_port_and_lets_it_go(self):
+        self.touch()                 # a pty has no DTR: nothing to refuse
+        again = self.serial.Serial(self.device, 115200, exclusive=True)
+        again.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -243,12 +243,89 @@ class DecodeTests(unittest.TestCase):
     def test_section_sizes_follow_the_wire_layout(self):
         sizes = {name: snap.layout_size(layout)
                  for name, layout, _ in snap.SECTIONS.values()}
-        self.assertEqual(sizes, {"system": 25, "line": 48, "master": 28,
+        self.assertEqual(sizes, {"system": 35, "line": 48, "master": 28,
                                  "discovery": 51, "host": 22, "units": 56,
                                  "candidates": 29, "feed_failures": 24,
-                                 "dryers": 77, "motor_samples": 23,
+                                 "dryers": 78, "motor_samples": 23,
                                  "refusals": 13})
+        # What a section must have at least: SYSTEM 25 bytes up to bridge
+        # 48, a DRYER row 77 from bridge 12 (73 before, its own layout).
+        self.assertEqual(snap.layout_size(snap.SYSTEM), 25)
+        self.assertEqual(snap.layout_size(snap.DRYER_V12), 77)
         self.assertEqual(len(body()), len(SILENT_LINE_BODY))
+
+    def test_bridge_60_vectors_decode_as_the_firmware_decodes_them(self):
+        # The firmware's own golden vectors at bridge 60 (its encoder and its
+        # reference decoder, tests/vectors/support_snapshot_v1.json).
+        with open(VECTORS_FILE.with_name("vectors_bridge60.json"),
+                  encoding="utf-8") as handle:
+            vectors = json.load(handle)["vectors"]
+        self.assertTrue(vectors)
+        for vector in vectors:
+            decoded = snap.decode_body(bytes.fromhex(vector["body_hex"]))
+            self.assertEqual(decoded, vector["decoded"], vector["name"])
+            self.assertEqual(snap.allowlisted(decoded), decoded,
+                             vector["name"])
+            self.assertEqual(decoded["system"]["boot_id"], "fe729c36")
+
+    def test_the_reading_says_whether_the_bridge_rescued_itself(self):
+        rescue = bytes.fromhex("fe729c36") + bytes((4, 1, 1, 1, 0, 0))
+        snapshot = snap.decode_body(b"\x01" + section(
+            0x01, encode_system()[2:] + rescue))
+        self.assertEqual(snap.classify(snapshot)["rescue"], [
+            "Boot: field boot v1 (fe729c36).",
+            "Before this start the bridge entered its update mode because "
+            "no host talked to it (back-off stage 1, start 1). 1 visit to "
+            "update mode since power-on."])
+        quiet = bytes.fromhex("ede09436") + bytes((0, 0, 1, 0, 0, 3))
+        snapshot = snap.decode_body(b"\x01" + section(
+            0x01, encode_system()[2:] + quiet))
+        self.assertEqual(snap.rescue_lines(snapshot), [
+            "Boot: field boot v2 (ede09436).",
+            "Before this start the bridge did not enter its update mode. No "
+            "visits to update mode since power-on.",
+            "USB driver: 0 interrupts before it joined USB, 3 endpoint "
+            "writes given up (0 expected)."])
+        # Nothing for a bridge before 60.
+        self.assertEqual(snap.rescue_lines(
+            snap.decode_body(b"\x01" + encode_system())), [])
+
+    def test_bridge_60_system_fields_and_older_bridges(self):
+        rescue = bytes.fromhex("ede09436") + bytes((3, 1, 4, 2, 0, 0))
+        decoded = snap.decode_body(
+            b"\x01" + section(0x01, encode_system()[2:] + rescue))["system"]
+        self.assertEqual(
+            {key: decoded[key] for key in (
+                "boot_id", "rescue_reason", "rescue_stage", "rescue_counter",
+                "rescue_visits", "usb_irqs_detached", "usb_status_giveups")},
+            {"boot_id": "ede09436", "rescue_reason": "silent_port", "rescue_stage": 1,
+             "rescue_counter": 4, "rescue_visits": 2, "usb_irqs_detached": 0,
+             "usb_status_giveups": 0})
+        for value, name in ((0, None), (1, "counter"), (2, "touch"),
+                            (3, "silent_port"), (4, "no_host"), (5, "usb_init"),
+                            (9, "unknown_9")):
+            value_bytes = rescue[:4] + bytes((value,)) + rescue[5:]
+            got = snap.decode_body(b"\x01" + section(
+                0x01, encode_system()[2:] + value_bytes))["system"]
+            self.assertEqual(got["rescue_reason"], name, value)
+        # Up to bridge 48: 25 bytes, none of the new keys.
+        old = snap.decode_body(b"\x01" + encode_system())["system"]
+        self.assertNotIn("boot_id", old)
+        self.assertNotIn("rescue_reason", old)
+        self.assertEqual(old["max_pass_gap_us"], 2210)
+        # A section that ends inside them keeps the ones it has.
+        part = snap.decode_body(b"\x01" + section(
+            0x01, encode_system()[2:] + rescue[:5]))["system"]
+        self.assertEqual((part["boot_id"], part["rescue_reason"]),
+                         ("ede09436", "silent_port"))
+        self.assertNotIn("rescue_stage", part)
+        with self.assertRaises(snap.SnapshotError):
+            snap.decode_body(b"\x01" + section(0x01,
+                                                encode_system()[2:26]))
+        allowed = snap.allowlisted({"format": 1, "system": dict(
+            decoded, boot_id="not hex!")})
+        self.assertNotIn("boot_id", allowed["system"])
+        self.assertEqual(allowed["system"]["rescue_visits"], 2)
 
     def test_motor_samples_decode_and_read(self):
         # Bridge firmware 15, section 0x14: the hub servo at setpoint 0x00,

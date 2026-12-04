@@ -46,6 +46,10 @@ _EVENT_FIELDS = {
     )),
     "session_retry": frozenset(("phase", "reason")),
     "bridge_waiting": frozenset(("reason",)),
+    # Output for an AMS's Klipper port was dropped because nothing read it
+    # (no-reader: Klipper had the port closed; not-read: open but not read
+    # until the PTY filled). Once per episode, with the bytes dropped so far.
+    "pty_output_dropped": frozenset(("node", "reason", "dropped_bytes")),
     "bridge_identity": frozenset((
         "result", "firmware_version", "boot_abi", "genuine_status",
         "reset_flags", "uptime_ms",
@@ -65,6 +69,14 @@ _EVENT_FIELDS = {
     # The AMS numbering reset (bridge 42): asked, then the bridge's answer
     # (started, power-cycle or a refusal).
     "ams_reset": frozenset(("result",)),
+    # Bridge 60 rescue: the bundled firmware on an update receiver nobody
+    # asked for (started, installed, rejected, failed, or skipped because
+    # the boot refused it before).
+    "rescue_install": frozenset(("firmware_version", "result", "reason")),
+    # The relay keeps off a bridge whose lock an update holds: once when it
+    # starts (with the holder's process ID, 0 when unknown), once when it
+    # ends.
+    "update_yield": frozenset(("result", "reason", "unit", "holder_pid")),
 }
 
 _CODE_FIELDS = frozenset((
@@ -75,6 +87,9 @@ _PATH_FIELDS = frozenset(("device", "device_link", "pty_directory"))
 _CODE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9.-]{0,63}$")
 _PATH_PATTERN = re.compile(r"^/[A-Za-z0-9._/+:-]{1,191}$")
 _NODE_PATTERN = re.compile(r"^[0-9a-f]{12}$")
+# The bridge's own serial (kept in reports: the owner's decision of
+# 2026-11-08), or its update receiver's ten digits.
+_UNIT_PATTERN = re.compile(r"^(CB[0-9A-F]{12}|[0-9A-F]{10}|unknown)$")
 
 
 class SupportLogError(ValueError):
@@ -111,6 +126,8 @@ def _validated_value(field: str, value):
         raise SupportLogError(f"support-log value type is invalid: {field}")
     if field == "node":
         valid = _NODE_PATTERN.fullmatch(value)
+    elif field == "unit":
+        valid = _UNIT_PATTERN.fullmatch(value)
     elif field in _CODE_FIELDS:
         valid = _CODE_PATTERN.fullmatch(value)
     elif field in _PATH_FIELDS:

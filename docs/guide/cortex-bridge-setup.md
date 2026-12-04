@@ -449,6 +449,7 @@ When all three are set, restart Klipper (**FIRMWARE RESTART** in Mainsail).
 Use **FIRMWARE RESTART** after every change to `oams.cfg`, not **RESTART**:
 the bridge stops an AMS as soon as Klipper goes quiet, so after a plain
 restart Klipper reports `Can not update MCU '...' config as it is shutdown`.
+OpenAMS then sends the FIRMWARE RESTART itself within a few seconds.
 
 **Check:** Klipper is **Ready**, and the console command `OAMSM_SELFTEST`
 reports each AMS without errors.

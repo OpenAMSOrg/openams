@@ -34,10 +34,16 @@ relay's name off a service name an earlier installer glued it to in
 moonraker.asvc (cortex_bridge.moonraker_asvc).
 
 The bridge stops an AMS whose Klipper went quiet for 4 s, as across a
-Klipper restart (an OpenAMS update restarts Klipper), and the next Klipper
-start then stops with "Can not update MCU '<ams>' config as it is shutdown".
-For an MCU on a bridge port the component sends the FIRMWARE_RESTART that
-clears it, at most once in 10 minutes.
+Klipper restart, and the next Klipper start then stops with "Can not update
+MCU '<ams>' config as it is shutdown". A restart of the relay closes the AMS
+ports under Klipper, which shuts down with "Lost communication with MCU
+'<ams>'". For an MCU on a bridge port the component sends the FIRMWARE_RESTART
+that clears either, within seconds (Klipper's state is read every 2 s; for a
+lost port, once the relay runs and the unit is back), and says afterwards in
+the console why it restarted Klipper. It never acts for another MCU, nor on a
+lost port while a print was running. Automatic restarts stop, with a
+warning for the user, after three in ten minutes that leave the error in
+place, or six in ten minutes whatever came of them.
 
 The relay service does the USB work; this component only reads its status
 file and talks to its control socket. It registers endpoints with plain
@@ -62,9 +68,20 @@ RELAY_SERVICE = "cortex-bridge"
 RELAY_FIRST_CHECK_SECONDS = 30.0
 RELAY_CHECK_SECONDS = 60.0
 RELAY_BACK_SECONDS = 60.0
-# At most one FIRMWARE_RESTART this often for a Klipper that started while an
-# AMS still held the bridge's stop.
-STOPPED_AT_START_PAUSE = 600.0
+# Klipper stopped by the bridge (a Klipper or relay restart): how often its
+# state is read, how long a lost port waits for the relay and its unit, and
+# the loop guard (automatic restarts that left the error in place).
+WATCH_SECONDS = 2.0
+LOST_PORT_WAIT_SECONDS = 60.0
+# Restarts that left the error in place. The normal path after a relay
+# restart already costs one (the first FIRMWARE_RESTART meets the start
+# error), so this must stay at 3 or more.
+LOOP_LIMIT = 3
+# All automatic restarts, whatever came of them: a port that drops, comes
+# back and drops again reaches ready each time but is still a loop.
+LOOP_LIMIT_ALL = 6
+LOOP_WINDOW_SECONDS = 600.0
+RECOVERY_WARNING_ID = "openams_bridge_recovery"
 KLIPPER_SETTLE_SECONDS = 5.0    # the old Klipper exits after FIRMWARE_RESTART
 KLIPPER_READY_SECONDS = 60.0
 POLL_SECONDS = 1.0
@@ -135,7 +152,15 @@ class OpenAmsBridge:
         self.relay_task = None
         self.relay_code = {"state": "unchecked", "detail": "",
                            "restarted": None}
-        self.stopped_at_start_at = None
+        self.watch_task = None
+        # The recovery of a Klipper the bridge stopped (check_klipper).
+        self.print_state = None        # print_stats while Klipper was ready
+        self.recovery_failures = []    # times of restarts that did not clear
+        self.recovery_restarts = []    # times of every automatic restart
+        self.recovery_given_up = False
+        self.recovery_note = None      # said in the console once ready
+        self.last_recovery = None
+        self.own_restart = False       # check_relay or an update restarts
         # Where `cortex-bridge.py support --submit` may send a support report
         # (cortex_bridge/support_submit.py), after asking. Unset by default;
         # read here so Moonraker accepts the option. This component sends
@@ -190,6 +215,7 @@ class OpenAmsBridge:
             not self.update_task.done(),
             "last_result": self.last_result,
             "relay_code": self.relay_code,
+            "recovery": self.last_recovery,
         }
 
     # -- the relay after an OpenAMS update ----------------------------------
@@ -200,6 +226,9 @@ class OpenAmsBridge:
         if self.restart_relay:
             self.relay_task = self.server.get_event_loop().create_task(
                 self._watch_relay())
+        if self.restart_klipper:
+            self.watch_task = self.server.get_event_loop().create_task(
+                self._watch_klipper())
 
     def fix_update_entry(self):
         """Correct the OpenAMS update entry's managed_services once; Moonraker
@@ -250,55 +279,225 @@ class OpenAmsBridge:
         await asyncio.sleep(RELAY_FIRST_CHECK_SECONDS)
         while True:
             try:
-                if await self.check_relay() != "restarted":
-                    await self.check_stopped_at_start()
+                await self.check_relay()
             except Exception as error:
                 _LOGGER.warning("openams_bridge: relay check failed: %s",
                                 error)
             await asyncio.sleep(RELAY_CHECK_SECONDS)
 
-    async def check_stopped_at_start(self):
-        """FIRMWARE_RESTART for a Klipper that stopped at start because an AMS
-        behind the bridge still held a stop; None when there is none. Only
-        for an MCU on a bridge port, at most once in 10 minutes."""
+    async def _watch_klipper(self):
+        while True:
+            try:
+                await self.check_klipper()
+            except Exception as error:
+                _LOGGER.warning("openams_bridge: Klipper check failed: %s",
+                                error)
+            await asyncio.sleep(WATCH_SECONDS)
+
+    async def check_klipper(self):
+        """One look at Klipper. Stopped by the bridge (an MCU on a bridge
+        port: its stop held over a Klipper restart, or its port lost with a
+        relay restart), it gets the FIRMWARE_RESTART that clears it. Returns
+        what was found or done; None when there is nothing for it."""
+        if self.own_restart or (self.update_task is not None and
+                                not self.update_task.done()):
+            return "busy"
         klippy_apis = self.server.lookup_component("klippy_apis", None)
+        if klippy_apis is None:
+            return None
         try:
             info = await klippy_apis.get_klippy_info()
         except Exception:
             return None
+        state = info.get("state")
         message = info.get("state_message", "") or ""
+        if state == "ready":
+            await self._klipper_ready()
+            return "ready"
+        if state not in ("error", "shutdown"):
+            return state
+        found = self._stopped_by_bridge(state, message,
+                                        info.get("config_file"))
+        if found is None:
+            return None
+        kind, mcu, uid = found
+        if self.recovery_given_up:
+            return "given-up"
+        if kind == "lost":
+            if await self._print_at_stop():
+                if self.recovery_note != "printing":
+                    self.recovery_note = "printing"
+                    _LOGGER.info("openams_bridge: Klipper lost %s during a "
+                                 "print; no automatic restart (%s)", mcu,
+                                 _reconnect().first_line(message))
+                return "printing"
+            if not await self._unit_back(uid):
+                return "waiting"
+            # That took up to a minute: look again. The user may have run
+            # FIRMWARE_RESTART, or a bridge update may have started.
+            if self.own_restart or (self.update_task is not None and
+                                    not self.update_task.done()):
+                return "busy"
+            try:
+                info = await klippy_apis.get_klippy_info()
+            except Exception:
+                return None
+            again = self._stopped_by_bridge(
+                info.get("state"), info.get("state_message", "") or "",
+                info.get("config_file"))
+            if again is None or again[:2] != (kind, mcu):
+                return "changed"
+            message = info.get("state_message", "") or ""
+        now = time.monotonic()
+        self.recovery_failures = [
+            t for t in self.recovery_failures
+            if now - t < LOOP_WINDOW_SECONDS]
+        self.recovery_restarts = [
+            t for t in self.recovery_restarts
+            if now - t < LOOP_WINDOW_SECONDS]
+        if len(self.recovery_failures) >= LOOP_LIMIT or \
+                len(self.recovery_restarts) >= LOOP_LIMIT_ALL:
+            return self._give_up(mcu, message)
+        reason = _reconnect().first_line(message)
+        _LOGGER.info("openams_bridge: Klipper %s (%s); FIRMWARE_RESTART",
+                     "started with %s still stopped by the bridge" % mcu
+                     if kind == "at-start" else
+                     "lost %s when the bridge relay restarted" % mcu, reason)
+        if self.recovery_note in (None, "printing") or \
+                self.last_recovery is None:
+            # The first stop of this episode is the reason the console gets
+            # once Klipper is ready, whatever the restarts meet on the way.
+            self.recovery_note = reason
+            self.last_recovery = {
+                "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "mcu": mcu, "kind": kind, "reason": reason, "restarts": 0,
+                "result": None}
+        self.last_recovery["restarts"] += 1
+        self.recovery_restarts.append(now)
+        if not await self._firmware_restart():
+            self.recovery_failures.append(now)
+            self.last_recovery["result"] = "not sent"
+            return "not sent"
+        state, _ = await self._klipper_settled()
+        self.last_recovery["result"] = state
+        if state != "ready":
+            self.recovery_failures.append(time.monotonic())
+        else:
+            await self._klipper_ready()
+        return state
+
+    def _stopped_by_bridge(self, state, message, printer_cfg):
+        """("at-start" | "lost", mcu, uid) when Klipper stopped because of an
+        MCU on a bridge port; None otherwise."""
         reconnect = _reconnect()
-        if info.get("state") != "error" or \
-                reconnect.SHUTDOWN_AT_START not in message:
+        if state == "error" and reconnect.SHUTDOWN_AT_START in message:
+            kind = "at-start"
+        elif reconnect.LOST_COMMUNICATION in message:
+            kind = "lost"
+        else:
             return None
         match = re.search(r"MCU '([^']+)'", message)
-        if match is None or match.group(1) not in \
-                self._bridge_mcus(info.get("config_file")):
+        if match is None:
             return None
-        now = time.monotonic()
-        if self.stopped_at_start_at is not None and \
-                now - self.stopped_at_start_at < STOPPED_AT_START_PAUSE:
+        uid = self._bridge_mcus(printer_cfg).get(match.group(1))
+        if uid is None:
             return None
-        self.stopped_at_start_at = now
-        _LOGGER.info("openams_bridge: Klipper started with %s still stopped "
-                     "by the bridge (%s); FIRMWARE_RESTART", match.group(1),
-                     reconnect.first_line(message))
-        if not await self._firmware_restart():
-            return None
-        state, _ = await self._klipper_after_restart(())
-        return state
+        return kind, match.group(1), uid
+
+    async def _print_at_stop(self):
+        """Whether a print ran when the port was lost: print_stats read while
+        Klipper was ready (every 2 s), or read now. A shutdown ends an SD
+        print as "paused", or "error" when its last command failed; an
+        "error" counts unless the last read while ready was already "error"
+        (an old print's)."""
+        now = await self._printer_state()
+        if self.print_state in ("printing", "paused") or \
+                now in ("printing", "paused"):
+            return True
+        return now == "error" and self.print_state != "error"
+
+    async def _unit_back(self, uid):
+        """The relay runs and lists the unit online again, within
+        LOST_PORT_WAIT_SECONDS."""
+        deadline = time.monotonic() + LOST_PORT_WAIT_SECONDS
+        while True:
+            status = self.read_relay_status() or {}
+            if status.get("state") == "running" and \
+                    uid in _reconnect().online_uids(status):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(POLL_SECONDS)
+
+    async def _klipper_settled(self):
+        """Klipper after a FIRMWARE_RESTART: (its state, message) once ready,
+        in error or shut down, or at KLIPPER_READY_SECONDS."""
+        await asyncio.sleep(KLIPPER_SETTLE_SECONDS)
+        deadline = time.monotonic() + KLIPPER_READY_SECONDS
+        while True:
+            state, message = await self._klippy_state()
+            if state in ("ready", "error", "shutdown") or \
+                    time.monotonic() >= deadline:
+                return state, message
+            await asyncio.sleep(POLL_SECONDS)
+
+    async def _klipper_ready(self):
+        """Klipper is ready: the loop guard starts over, a warning the guard
+        left is withdrawn, the print state is kept for the next shutdown, and
+        an automatic restart is explained in the console once."""
+        self.recovery_failures = []
+        if self.recovery_given_up:
+            # The user brought Klipper back: the guard starts over.
+            self.recovery_given_up = False
+            self.recovery_restarts = []
+            remove = getattr(self.server, "remove_warning", None)
+            if remove is not None:
+                remove(RECOVERY_WARNING_ID)
+        state = await self._printer_state()
+        if state is not None:       # a failed read keeps what was known
+            self.print_state = state
+        note, self.recovery_note = self.recovery_note, None
+        if note and note != "printing":
+            self._console(
+                "OpenAMS restarted Klipper (FIRMWARE_RESTART) after: %s"
+                % note)
+
+    def _give_up(self, mcu, message):
+        self.recovery_given_up = True
+        reason = _reconnect().first_line(message)
+        text = ("OpenAMS: Klipper keeps stopping after automatic restarts "
+                "(%s); no more automatic restarts. Check the AMS behind the "
+                "Cortex Bridge, then run FIRMWARE_RESTART." % reason)
+        _LOGGER.warning("openams_bridge: %s", text)
+        add = getattr(self.server, "add_warning", None)
+        if add is not None:
+            add(text, warn_id=RECOVERY_WARNING_ID, log=False)
+        if self.last_recovery is not None:
+            self.last_recovery = dict(self.last_recovery, result="given-up")
+        return "given-up"
+
+    def _console(self, text):
+        """A console line from Moonraker itself, as its announcements are
+        sent: kept in the G-code store, so Mainsail shows it after a reload
+        too, and needing no Klipper section."""
+        _LOGGER.info("openams_bridge: %s", text)
+        try:
+            self.server.send_event("server:gcode_response", "// " + text)
+        except Exception as error:
+            _LOGGER.info("openams_bridge: not in the console: %s", error)
 
     @staticmethod
     def _bridge_mcus(printer_cfg):
-        """The [mcu] names on a bridge port in Klipper's config folder."""
+        """{[mcu] name: unit uid} for the MCUs on a bridge port in Klipper's
+        config folder."""
         if not printer_cfg:
-            return set()
+            return {}
         _on_path()
         from cortex_bridge import config as bridge_config
-        names = set()
+        names = {}
         for path in Path(printer_cfg).expanduser().parent.glob("*.cfg"):
             try:
-                names |= set(bridge_config.bridge_ports(
+                names.update(bridge_config.bridge_ports(
                     path.read_text(encoding="utf-8", errors="replace")))
             except OSError:
                 continue
@@ -337,6 +536,14 @@ class OpenAmsBridge:
         in_use = reconnect.online_uids(status)
         _LOGGER.info("openams_bridge: the bridge relay runs OpenAMS code from "
                      "before an update; restarting it")
+        self.own_restart = True
+        try:
+            return await self._restart_relay(machine, status, in_use)
+        finally:
+            self.own_restart = False
+
+    async def _restart_relay(self, machine, status, in_use):
+        reconnect = _reconnect()
         try:
             await machine.do_service_action("restart", RELAY_SERVICE)
         except Exception as error:

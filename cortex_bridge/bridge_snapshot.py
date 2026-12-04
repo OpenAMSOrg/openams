@@ -87,6 +87,12 @@ OUTCOME = ("success", "failed", "cancelled", "timeout", "aborted")
 EVIDENCE = ("hypothesis", "observed", "qualified")
 SEVERITY = ("none", "info", "pause", "stop")
 LATCH = ("none", "emergency", "watchdog")
+# Why the bridge entered its boot's update receiver just before this start
+# (bridge 60): 0 it did not (null); after three failed starts; asked by the
+# host's touch; a port opened with nothing said on it; no host talking to
+# it since the start; its USB not starting.
+RESCUE_REASON = ("none", "counter", "touch", "silent_port", "no_host",
+                 "usb_init")
 MARKERS = {0xFF: "ams", 0xFE: "ams_ht"}
 # Family ids and announce markers in a sentence.
 FAMILY_TEXT = {"ams1": "AMS 1", "ams2pro": "AMS 2 Pro", "ams_ht": "AMS HT",
@@ -198,6 +204,10 @@ def _uid(raw: bytes) -> str:
     return raw.hex()
 
 
+def _hex32(value: int) -> str:
+    return "%08x" % value
+
+
 def _reply(raw: bytes) -> str:
     """The unit's latest dryer status answer, 110 hex digits (zero past its
     length). The one block of received bytes a report carries: status bytes
@@ -221,7 +231,8 @@ def _suffix(raw: bytes):
 
 # A field: (name, width, rule, kind). ``kind`` is what ``allowlisted``
 # accepts for it: int, int? (or None), enum, enum? (or None), bits, uid,
-# version, suffix. A rule marked BYTES gets the raw bytes.
+# hex (8 hex digits), version, suffix. A rule marked BYTES gets the raw
+# bytes.
 BYTES = "bytes"
 
 
@@ -239,6 +250,22 @@ SYSTEM = (
     _f("master_acquisitions", 2), _f("master_since_ms", 4, _instant, "int?"),
     _f("max_pass_gap_us", 4),
 )
+# Bridge 60 appends these (35 bytes in all). A SYSTEM section that ends
+# before one of them, as every bridge up to 48 sends it (25 bytes), simply
+# lacks it, as in the firmware's reference decoder:
+# boot_id is an opaque build ID of the bridge's boot (field boot v1
+# fe729c36, v2 ede09436), the same on every unit with that boot;
+# rescue_reason, _stage, _counter and _visits say whether and why the app
+# entered the update receiver before this start, with the back-off stage of
+# its timed visits, the start counter and the visits since power-on; the two
+# USB counters are 0 on a healthy bridge.
+SYSTEM_BRIDGE_60 = (
+    _f("boot_id", 4, _hex32, "hex"),
+    _f("rescue_reason", 1, _enum(RESCUE_REASON, 0), "enum?"),
+    _f("rescue_stage", 1), _f("rescue_counter", 1), _f("rescue_visits", 1),
+    _f("usb_irqs_detached", 1), _f("usb_status_giveups", 1),
+)
+SYSTEM_ALL = SYSTEM + SYSTEM_BRIDGE_60
 LINE = tuple(_f(name, 4) for name in (
     "bytes", "parity_errors", "framing_errors", "noise_errors", "overruns",
     "messages", "check_errors", "malformed", "skipped_bytes")) + tuple(
@@ -346,11 +373,16 @@ DRYER_V11 = (
 # Bridge firmware 20 adds 7: a rotating start refused with filament out.
 START = ("none", "confirmed", "sent", "refused_busy", "refused_hub",
          "not_confirmed", "failed", "refused_rotate")
-DRYER = DRYER_V11 + (
+DRYER_V12 = DRYER_V11 + (
     _f("start", 1, _enum(START), "enum"),
     _f("start_state", 1),
     _f("start_lanes", 1),
     _f("start_bay", 1, _index, "int?"),
+)
+# Bridge firmware 25 appends whether it parsed the reply (78 bytes); a row
+# that ends before it lacks the key.
+DRYER = DRYER_V12 + (
+    _f("reply_accepted", 1, lambda value: value != 0, "bool"),
 )
 # The same 73 bytes from bridge firmware 10 (its moisture loop).
 DRYER_V10 = (
@@ -376,7 +408,7 @@ REFUSAL_ROW = (
 
 # id: (name, layout, one row per section?)
 SECTIONS = {
-    0x01: ("system", SYSTEM, False),
+    0x01: ("system", SYSTEM_ALL, False),
     0x02: ("line", LINE, False),
     0x03: ("master", MASTER, False),
     0x04: ("discovery", DISCOVERY, False),
@@ -394,14 +426,23 @@ def layout_size(layout) -> int:
     return sum(field[1] for field in layout)
 
 
+# Fields a later firmware appended to a layout: a section that ends before
+# one of them lacks it (decoded without the key), as in the firmware's
+# reference decoder. How many, counted from the end of the layout.
+OPTIONAL_TAIL = {SYSTEM_ALL: len(SYSTEM_BRIDGE_60), DRYER: 1}
+
+
 def _decode_fields(layout, value: bytes, name: str) -> dict:
-    if len(value) < layout_size(layout):
+    optional = OPTIONAL_TAIL.get(layout, 0)
+    minimum = layout_size(layout[:len(layout) - optional])
+    if len(value) < minimum:
         raise SnapshotError("the %s section is %d bytes, shorter than the %d "
-                            "this host reads" % (name, len(value),
-                                                 layout_size(layout)))
+                            "this host reads" % (name, len(value), minimum))
     out = {}
     offset = 0
     for field, width, rule, _ in layout:
+        if offset + width > len(value):
+            break                     # an appended field this one lacks
         raw = value[offset:offset + width]
         offset += width
         if isinstance(rule, tuple):
@@ -443,7 +484,7 @@ def decode_body(body: bytes) -> dict:
         if section_id == 0x13:
             if (out.get("system") or {}).get("app_version") == 10:
                 layout = DRYER_V10
-            elif len(value) < layout_size(DRYER):
+            elif len(value) < layout_size(DRYER_V12):
                 layout = DRYER_V11                # firmware 11: 73 bytes
         if not table and section_id == last_id:
             raise SnapshotError("the %s section appears twice" % name)
@@ -642,7 +683,58 @@ def classify(snapshot) -> dict:
     reading["feed_failures"] = feed_failure_lines(snapshot)
     reading["dryers"] = dryer_lines(snapshot)
     reading["motor_samples"] = motor_sample_lines(snapshot)
+    reading["rescue"] = rescue_lines(snapshot)
     return reading
+
+
+# The boots the field runs (system.boot_id, bridge 60): an opaque build ID,
+# the same on every unit with that boot.
+BOOT_NAMES = {"fe729c36": "field boot v1", "ede09436": "field boot v2"}
+RESCUE_TEXT = {
+    "counter": "after three starts in a row that did not get going",
+    "touch": "asked to by the host (an update)",
+    "silent_port": "because a port was opened and nothing was said on it",
+    "no_host": "because no host talked to it",
+    "usb_init": "because its USB did not start",
+}
+
+
+def rescue_lines(snapshot) -> list:
+    """Bridge 60 and later: which boot it has, whether it entered its update
+    mode by itself before this start (and why, at which back-off stage and
+    start count), its visits to update mode since power-on, and the two USB
+    driver counters when they are not 0. Nothing for an older bridge."""
+    system = (snapshot or {}).get("system") or {}
+    if "boot_id" not in system:
+        return []
+    boot = system["boot_id"]
+    lines = ["Boot: %s (%s)." % (BOOT_NAMES.get(boot, "an unknown boot"),
+                                 boot)]
+    reason = system.get("rescue_reason")
+    visits = system.get("rescue_visits")
+    since = ""
+    if isinstance(visits, int):
+        since = " %s since power-on." % (
+            "No visits to update mode" if visits == 0 else
+            "%d visit%s to update mode" % (visits, "" if visits == 1
+                                           else "s"))
+    if "rescue_reason" in system and reason is None:
+        lines.append("Before this start the bridge did not enter its update "
+                     "mode." + since)
+    elif "rescue_reason" in system:
+        lines.append("Before this start the bridge entered its update mode "
+                     "%s (back-off stage %s, start %s)." % (
+                         RESCUE_TEXT.get(reason, reason),
+                         system.get("rescue_stage"),
+                         system.get("rescue_counter")) + since)
+    irqs = system.get("usb_irqs_detached") or 0
+    giveups = system.get("usb_status_giveups") or 0
+    if irqs or giveups:
+        lines.append("USB driver: %d interrupt%s before it joined USB, %d "
+                     "endpoint write%s given up (0 expected)." % (
+                         irqs, "" if irqs == 1 else "s", giveups,
+                         "" if giveups == 1 else "s"))
+    return lines
 
 
 PRIMITIVE_TEXT = {0x02: "stop", 0x03: "pull back or feed (03)",
@@ -975,6 +1067,7 @@ def _classify(snapshot) -> dict:
 
 _ENUM_TEXT = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _UID_TEXT = re.compile(r"^[0-9a-f]{12}$")
+_HEX32_TEXT = re.compile(r"^[0-9a-f]{8}$")
 _SUFFIX_TEXT = re.compile(r"^(?:[\x20-\x7e]{4}|0x[0-9a-f]{8})$")
 _REPLY_TEXT = re.compile(r"^[0-9a-f]{%d}$" % (2 * DRYER_REPLY_SIZE))
 
@@ -1007,6 +1100,8 @@ def _allowed(kind: str, value) -> bool:
         return isinstance(value, str) and bool(_ENUM_TEXT.match(value))
     if kind == "uid":
         return isinstance(value, str) and bool(_UID_TEXT.match(value))
+    if kind == "hex":
+        return isinstance(value, str) and bool(_HEX32_TEXT.match(value))
     if kind == "version":
         return isinstance(value, list) and len(value) == 4 and \
             all(_is_int(v) and 0 <= v <= 255 for v in value)
@@ -1078,5 +1173,5 @@ __all__ = [
     "RETRY_DELAY_S", "SECTIONS", "SNAPSHOT_METHOD", "SnapshotError",
     "SnapshotQuery",
     "allowlisted", "classify", "decode_body", "enum_name", "failure", "gate",
-    "layout_size", "make_request", "parse_report",
+    "layout_size", "make_request", "parse_report", "rescue_lines",
 ]
