@@ -369,6 +369,29 @@ def port_dtr(port):
 ROSTER_RESYNC_S = 5.0
 
 
+# F-02: from this bridge firmware a mux protocol fault keeps the virtual MCU
+# sessions and a repeated Klipper block is answered without being run, so the
+# relay may keep a node's queued frames across the roster flap that follows.
+FLAP_HOLD_MIN_FIRMWARE = 76
+# Fallback images carry older code (77 is 75's, which is 73's: no kept
+# sessions, no strict sequencing) and are never held. Every fallback so far
+# has had the odd number after its release (61, 71, 73, 75, 77), so an odd
+# version is taken for one: a fallback not listed here yet must not be held
+# by mistake, since a held frame would then reach a session the bridge has
+# reset. An odd release that does keep sessions only loses the hold.
+FLAP_HOLD_FALLBACK_FIRMWARE = frozenset((77,))
+
+
+def flap_hold_supported(firmware) -> bool:
+    """True when the bridge reported firmware that keeps sessions across a
+    roster flap (FLAP_HOLD_MIN_FIRMWARE or later, not a fallback image)."""
+    firmware = firmware or {}
+    version = firmware.get("version")
+    return firmware.get("state") == "known" and isinstance(version, int) \
+        and version >= FLAP_HOLD_MIN_FIRMWARE and version % 2 == 0 \
+        and version not in FLAP_HOLD_FALLBACK_FIRMWARE
+
+
 def wait_for_roster(port, *, clock=time.monotonic,
                     timeout: float = ROSTER_TIMEOUT) -> bytes:
     """Read the four-byte header of the bridge's first roster message.
@@ -1681,6 +1704,9 @@ class Relay:
         self.bridge_restarted = False
         self.forget_silence()
         self.core.roster_handler = self.accept_roster
+        # Until this bridge reports firmware that answers a repeated block
+        # without running it, a roster flap drops the node's state (F-02).
+        self.core.hold_flaps = False
         reported = query.firmware if query is not None else None
         summary_at = time.monotonic() + SUMMARY_INTERVAL
         status_at = 0.0
@@ -1721,6 +1747,7 @@ class Relay:
                     if query.firmware is not reported:
                         reported = query.firmware
                         self.status.set(firmware=reported)
+                        self.core.hold_flaps = flap_hold_supported(reported)
                         if query.finished:
                             self.log_identity(reported)
                         if (reported or {}).get("state") == "known":

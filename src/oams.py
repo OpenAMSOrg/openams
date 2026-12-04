@@ -927,6 +927,8 @@ class OAMS(oams_ext.UnitHooks):
         data = self._telemetry.get("dryer", {})
         heater = data.get("heater_permille")
         fan = data.get("fan_permille")
+        if not self._heater_duty_reported():
+            heater = fan = None          # zeros that measure nothing
         status = {
             "state": data.get("state_name", "unknown"),
             "target_c": data.get("target_c"),
@@ -2585,7 +2587,24 @@ class OAMS(oams_ext.UnitHooks):
         state = data.get("state_name")
         if state in self._DRYER_HEATING_STATES:
             return True
-        return state == "cooldown" and (data.get("heater_permille") or 0) > 0
+        return state == "cooldown" and self._heater_duty_reported() and \
+            (data.get("heater_permille") or 0) > 0
+
+    def _heater_duty_reported(self):
+        """False when the firmware says its dryer report carries no heater
+        duty or fan speed (AMS_CAP_HEATER_DUTY = 0: Cortex Bridge 78 and
+        later on the AMS HT and AMS 2 Pro, whose own dryer report has
+        neither). heater_permille and fan_permille then read 0 without
+        measuring anything, so they are shown as not reported and never
+        count as a heater on. Absent (older bridges, OpenAMS boards):
+        reported, as before."""
+        consts = getattr(self, "firmware_constants", None) or {}
+        if "AMS_CAP_HEATER_DUTY" not in consts:
+            return True
+        try:
+            return int(consts["AMS_CAP_HEATER_DUTY"]) != 0
+        except (TypeError, ValueError):
+            return True
 
     def _dryer_status_received(self, params):
         data = self._telemetry_data(params)
@@ -3665,10 +3684,14 @@ class OAMS(oams_ext.UnitHooks):
         domain = (getattr(self, "_telemetry", None) or {}).get("domain") or {}
         if self._dryer_heating() or domain.get("dryer_state") in (1, 2, 3):
             return "drying"
-        # load, follow, unload or positioning (a Cortex Bridge reports its
-        # standing follower as idle: nothing runs then)
-        if (getattr(self, "action_status", None) is not None
-                or domain.get("motion_state") in (1, 2, 3, 5)):
+        # load, unload or positioning. A standing follower is not moving for
+        # this: bridge 76 reports it as idle, bridge 78 honestly as follow
+        # (2) while no host action runs, and a no-fault clear leaves it
+        # running on 78 (bridge agent, 2026-12-04). A follow inside a load
+        # or unload has a host action.
+        if getattr(self, "action_status", None) is not None:
+            return "moving"
+        if domain.get("motion_state") in (1, 3, 5):
             return "moving"
         return None
 

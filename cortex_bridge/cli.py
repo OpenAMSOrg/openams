@@ -198,6 +198,47 @@ def printer_activity(url: str, timeout: float = 5.0):
             status.get("idle_timeout", {}).get("state"))
 
 
+def printer_state_unknown(url: str, timeout: float = 5.0):
+    """Called when the print state could not be read: None when that is
+    because Klipper does not run (Moonraker answers and says so; Klipper
+    cannot print then), else why the state is unknown. An unknown state
+    could be a print, so a command that takes the AMS away refuses it unless
+    told otherwise (--force)."""
+    try:
+        data = moonraker(url, "/server/info", timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return ("Moonraker at %s refuses this computer (HTTP %s): add "
+                    "it to trusted_clients in moonraker.conf" % (
+                        url, exc.code))
+        return "Moonraker at %s answers with an error (HTTP %s)" % (
+            url, exc.code)
+    except (OSError, ValueError, urllib.error.URLError):
+        return "Moonraker does not answer at %s" % url
+    klippy = (data.get("result") or {}).get("klippy_state")
+    if klippy is not None and klippy != "ready":
+        return None
+    # Ready, or a Moonraker that does not say (an unknown version): the
+    # state could still be a print.
+    return "Klipper runs, but its print state could not be read"
+
+
+def refuse_unknown_printer(url: str, force: bool,
+                           flag: str = "--assume-idle"):
+    """True (and says why) when the print state is unknown and `force` is
+    not given; False when the command may go on."""
+    why = printer_state_unknown(url)
+    if why is None:
+        return False
+    if force:
+        print("cortex-bridge: %s; going on because of %s." % (why, flag),
+              file=sys.stderr)
+        return False
+    print_failure(update_messages.explain("PrinterUnknown", detail=why,
+                                          reason_code=flag))
+    return True
+
+
 def run_gcode(url: str, script: str):
     """Run one G-code line through Moonraker: (True, "") or (False, why)."""
     try:
@@ -588,6 +629,10 @@ def cmd_ams_reset_ids(args, *, sleep=time.sleep, clock=time.monotonic,
                       interactive=None) -> int:
     run_dir = Path(args.run_dir)
     state, idle = printer_activity(args.moonraker)
+    if state is None and idle is None and refuse_unknown_printer(
+            args.moonraker, getattr(args, "assume_idle", False),
+            "--assume-idle"):
+        return 1
     if state in ("printing", "paused"):
         print("cortex-bridge: not while a print is %s." % state,
               file=sys.stderr)
@@ -912,6 +957,12 @@ def ensure_relay_current(args, method: str, *, sleep=time.sleep,
           "this yet. A restart loads the new code."
           % (RELAY_SERVICE, " at %s UTC" % started if started else ""))
     state = printer_state(args.moonraker)
+    # The restart costs Klipper its AMS: an unreadable print state could be
+    # a print (ams-firmware update and listen both come through here).
+    if state is None and refuse_unknown_printer(
+            args.moonraker, getattr(args, "assume_idle", False),
+            "--assume-idle"):
+        return False
     if state in ("printing", "paused"):
         print("Klipper is %s: when no print runs, run: sudo systemctl restart "
               "%s, then FIRMWARE RESTART in Mainsail, then this command again."
@@ -1347,6 +1398,10 @@ def ams_firmware_update(args, images: list) -> int:
               % (name, unit["uid"], installed))
         return 0
     state = printer_state(args.moonraker)
+    if state is None and refuse_unknown_printer(
+            args.moonraker, getattr(args, "assume_idle", False),
+            "--assume-idle"):
+        return 1
     if state in ("printing", "paused"):
         print("Klipper is %s: update the AMS when no print runs." % state,
               file=sys.stderr)
@@ -1918,6 +1973,12 @@ def update_command(args) -> int:
 
     state, idle = printer_activity(args.moonraker)
     waiting = getattr(args, "wait", None) is not None
+    # An unknown print state could be a print: refused unless --assume-idle
+    # (with or without --wait). Klipper not running at all is not a print.
+    if state is None and idle is None and refuse_unknown_printer(
+            args.moonraker, getattr(args, "assume_idle", False),
+            "--assume-idle"):
+        return 1
     # `--wait --force` is for a bridge that does not work while a print is
     # still on; --yes never skips this.
     forced = waiting and getattr(args, "force", False)
@@ -2614,6 +2675,9 @@ def parser() -> argparse.ArgumentParser:
     update.add_argument("--force", action="store_true",
                         help="with --wait: wait even while Klipper prints "
                         "(the print loses its AMS)")
+    update.add_argument("--assume-idle", action="store_true",
+                        help="go on when the printer's state cannot be read "
+                        "(Moonraker not answering)")
     update.set_defaults(func=cmd_update)
 
     forget = commands.add_parser(
@@ -2658,6 +2722,9 @@ def parser() -> argparse.ArgumentParser:
                        help="with update: do not ask for confirmation")
     amsfw.add_argument("--force", action="store_true",
                        help="with update: install even the version it runs")
+    amsfw.add_argument("--assume-idle", action="store_true",
+                       help="with update or listen: go on when the printer's "
+                       "state cannot be read (Moonraker not answering)")
     amsfw.add_argument("--resume", action="store_true",
                        help="with update: the AMS waits in its loader and is "
                        "not listed; name it with --unit <bus index> and "
@@ -2692,6 +2759,9 @@ def parser() -> argparse.ArgumentParser:
         "and on again")
     reset.add_argument("--yes", action="store_true",
                        help="do not ask for confirmation")
+    reset.add_argument("--assume-idle", action="store_true",
+                       help="go on when the printer's state cannot be read "
+                       "(Moonraker not answering)")
     reset.set_defaults(func=cmd_ams_reset_ids)
 
     support = commands.add_parser(

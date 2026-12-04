@@ -50,6 +50,11 @@ _EVENT_FIELDS = {
     # (no-reader: Klipper had the port closed; not-read: open but not read
     # until the PTY filled). Once per episode, with the bytes dropped so far.
     "pty_output_dropped": frozenset(("node", "reason", "dropped_bytes")),
+    # A node's roster entry flapped offline and back (bridge firmware 76 and
+    # later, after a mux protocol fault): kept with what it had queued, or
+    # dropped because it did not come back within the hold (F-02).
+    "node_flap_kept": frozenset(("node", "held_ms")),
+    "node_flap_expired": frozenset(("node",)),
     "bridge_identity": frozenset((
         "result", "firmware_version", "boot_abi", "genuine_status",
         "reset_flags", "uptime_ms",

@@ -88,6 +88,17 @@ def explain(error: str, *, reason_code: str = "", detail: str = "",
             "outcome": "Nothing was changed.",
             "action": "Update the bridge when the printer is idle.",
         }
+    if error == "PrinterUnknown":
+        # `reason_code` is the option that overrides it (--assume-idle).
+        return {
+            "summary": "OpenAMS cannot tell whether the printer is printing: "
+                       "%s." % (detail or "its state cannot be read"),
+            "outcome": "Nothing was changed.",
+            "action": "Start Moonraker (or give its address with "
+                      "--moonraker), or, if you are sure no print runs, run "
+                      "this again with %s." % (reason_code or
+                                               "--assume-idle"),
+        }
     if error == "BridgeBusy":
         # Asked before anything was touched. `detail` names the units the
         # bridge's snapshot shows working, when it does; reason_code "held"

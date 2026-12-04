@@ -2250,8 +2250,16 @@ class InterruptTests(TempDir):
             self.dir, "lock"))
 
         def child_setup():
+            # The child starts with the dispositions an interactive shell
+            # gives a foreground command, whatever this test runner
+            # inherited: a suite started as a background job of a shell
+            # without job control has SIGINT ignored, and the child would
+            # inherit that (2026-12-03: the Ctrl-C test then timed out).
             if ignore_sigint:
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
+            else:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
         child = subprocess.Popen(
             [sys.executable, "-c", INTERRUPTED_DRIVER, str(ROOT), phase,
              package, os.path.join(self.dir, "run")],

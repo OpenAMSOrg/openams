@@ -35,6 +35,10 @@ HEADER_SIZE = 4
 UID_SIZE = 6
 MAX_NODES = 4
 MAX_CREDITS = 4
+# F-02: bridge firmware 76 and later keep a node's virtual MCU session across
+# a mux protocol fault but still flap its roster entry (offline, about 200 ms,
+# online). A node that comes back within this long keeps what it had queued.
+FLAP_HOLD_S = 1.0
 MAX_SERIAL = 64
 ROSTER_ENTRY_SIZE = UID_SIZE + 1
 ROSTER_PAYLOAD_SIZE = 5 + MAX_NODES * ROSTER_ENTRY_SIZE
@@ -415,6 +419,11 @@ class NodeEndpoint:
         self.host_absent = False
         self.dropped_host_bytes = 0
         self.drop_reported = False
+        # While a short roster flap is held (F-02): when the hold ends, and
+        # when it began.
+        self.hold_until: float | None = None
+        self.held_at: float | None = None
+        self.held_ms = 0
         device_dir.mkdir(parents=True, exist_ok=True)
         master_fd, slave_fd = os.openpty()
         try:
@@ -444,28 +453,72 @@ class NodeEndpoint:
             )
         self.path.symlink_to(slave_name)
 
-    def apply(self, status: NodeStatus) -> None:
+    def apply(self, status: NodeStatus, *, hold_flap: bool = False,
+              now: float | None = None) -> str | None:
+        """Take the node's roster entry. Returns "held" when an offline
+        entry starts a flap hold, "kept" when the node came back within it
+        (with how long it was away in held_ms), else None.
+
+        hold_flap (bridge firmware 76 and later, F-02): such a bridge keeps
+        the node's session across a mux protocol fault and only flaps the
+        roster, so an offline entry keeps the queued Klipper frames, the
+        replies not yet written to the PTY, the partial frame and Klipper's
+        unread input for FLAP_HOLD_S, and an online entry within that
+        refills the credits and goes on with them. Klipper's retransmits of
+        frames that were in flight then reach the bridge twice; 76's strict
+        sequencing answers a repeated block without running it, which older
+        firmware would not, hence the gate. Without an online within the
+        hold, everything is dropped as for any offline node (expire_hold)."""
         if status.uid != self.uid:
             raise ProtocolError("PTY status UID mismatch")
         _validate_node(status)
+        if now is None:
+            now = time.monotonic()
         was_online = self.online
         self.online = status.online
         if not self.online:
             self.credits = 0
-            self.frames.clear()
-            # A reply that could not be written before this authoritative
-            # offline transition belongs to the old node session. Never flush
-            # it after the node disappears or into a later online session.
-            self.to_host.clear()
-            self.decoder.clear()
-            self._discard_host_input()
+            if hold_flap and self.hold_until is not None and not was_online:
+                return None          # a repeated offline entry: hold goes on
+            if hold_flap and was_online:
+                self.hold_until = now + FLAP_HOLD_S
+                self.held_at = now
+                return "held"
+            self._drop_session()
         elif not was_online:
+            if self.hold_until is not None and now <= self.hold_until:
+                self.held_ms = int(round((now - self.held_at) * 1000))
+                self.hold_until = self.held_at = None
+                self.credits = MAX_CREDITS
+                return "kept"
+            if self.hold_until is not None:
+                self._drop_session()     # back too late: as after any offline
+            self.hold_until = self.held_at = None
             # Bytes typed while the target was absent have no reconnect-safe
             # destination and must not spring to life on rediscovery.
             self.frames.clear()
             self.decoder.clear()
             self._discard_host_input()
             self.credits = MAX_CREDITS
+        return None
+
+    def _drop_session(self) -> None:
+        self.hold_until = self.held_at = None
+        self.frames.clear()
+        # A reply that could not be written before this authoritative
+        # offline transition belongs to the old node session. Never flush
+        # it after the node disappears or into a later online session.
+        self.to_host.clear()
+        self.decoder.clear()
+        self._discard_host_input()
+
+    def expire_hold(self, now: float) -> bool:
+        """End a flap hold whose node did not come back in time: drop what
+        it kept, as at any offline. True when it did."""
+        if self.hold_until is None or self.online or now <= self.hold_until:
+            return False
+        self._drop_session()
+        return True
 
     def read_host(self) -> None:
         # collect_outbound() may call this directly after the selector path
@@ -597,6 +650,7 @@ class NodeEndpoint:
     def revoke(self) -> None:
         self.online = False
         self.credits = 0
+        self.hold_until = self.held_at = None
         self.frames.clear()
         self.to_host.clear()
         self.decoder.clear()
@@ -659,6 +713,9 @@ class CortexCore:
         self.roster_handler: Callable[..., None] | None = None
         self.roster_handler_errors = 0
         self.roster_statuses: tuple[NodeStatus, ...] | None = None
+        # Hold a node's state across a short roster flap (F-02): set by the
+        # relay once the bridge has reported firmware 76 or later.
+        self.hold_flaps = False
         self.bridge_to_host_messages = 0
         self.bridge_to_host_bytes = 0
         self.host_to_bridge_messages = 0
@@ -796,11 +853,17 @@ class CortexCore:
         if message.kind == MessageType.ROSTER:
             generation, statuses = parse_roster(message)
             present = {status.uid for status in statuses}
+            now = time.monotonic()
             for uid, endpoint in self.nodes.items():
                 if uid not in present:
-                    endpoint.apply(NodeStatus(uid, False))
+                    # A unit that left the roster is gone, not flapping.
+                    endpoint.apply(NodeStatus(uid, False), now=now)
             for status in statuses:
-                self._endpoint(status.uid).apply(status)
+                endpoint = self._endpoint(status.uid)
+                if endpoint.apply(status, hold_flap=self.hold_flaps,
+                                  now=now) == "kept":
+                    self._report("node_flap_kept", node=status.uid.hex(),
+                                 held_ms=endpoint.held_ms)
             self.roster_generation = generation
             previous, self.roster_statuses = self.roster_statuses, statuses
             self._report(
@@ -838,8 +901,11 @@ class CortexCore:
         if self.connection_epoch is None or self.roster_generation is None:
             return []
         output: list[bytes] = []
+        now = time.monotonic()
         for uid in sorted(self.nodes):
             endpoint = self.nodes[uid]
+            if endpoint.expire_hold(now):
+                self._report("node_flap_expired", node=uid.hex())
             endpoint.read_host()
             for frame in endpoint.take_frames():
                 encoded = make_host_data(uid, frame).encode(

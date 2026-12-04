@@ -460,6 +460,8 @@ class CommandLineTests(unittest.TestCase):
                     mock.patch.object(cli, "printer_state", return_value=None), \
                     mock.patch.object(cli, "printer_activity",
                                       return_value=(None, None)), \
+                    mock.patch.object(cli, "printer_state_unknown",
+                                      return_value=None), \
                     mock.patch.object(cli, "usb_devices",
                                       return_value=[BRIDGE_ON_USB]), \
                     mock.patch.object(bridge_info, "query_direct",
@@ -501,6 +503,9 @@ class CommandLineTests(unittest.TestCase):
             mock.patch.object(cli, "printer_state", return_value=None),
             mock.patch.object(cli, "printer_activity",
                               return_value=(None, None)),
+            # Klipper does not run in these tests: not a print.
+            mock.patch.object(cli, "printer_state_unknown",
+                              return_value=None),
             mock.patch.object(cli, "usb_devices",
                               return_value=[BRIDGE_ON_USB]),
         ]
