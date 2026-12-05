@@ -229,6 +229,10 @@ class OAMS(oams_ext.UnitHooks):
     _arrival_sent_gen = None
     # The firmware's last follower refusal (C1 §4.2) as a readable reason.
     follower_refusal = None
+    # A no-fault clear of this unit leaves a running follower running (a
+    # Cortex Bridge's slot-light clear; checked live, see the manager's
+    # _lanes_keeping_follower). An inline Follower's clear stops it.
+    clear_keeps_follower = True
     _follower_reply = None
     # Whether this firmware has answered a follower request (a C1 firmware,
     # protocol_version set, always does, C1 §4.2).

@@ -112,6 +112,10 @@ FLAG_ERROR_LATCHED = 1 << 5
 
 
 class Follower:
+    # cmd_clear_errors hard-stops the follow loop: a Reset never keeps this
+    # unit's lane reading following.
+    clear_keeps_follower = False
+
     def __init__(self, config):
         self.printer = config.get_printer()
         self.name = config.get_name()               # "follower <name>"

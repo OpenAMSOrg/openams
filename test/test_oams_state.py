@@ -318,6 +318,49 @@ class ClearErrorsTests(unittest.TestCase):
         self.assertEqual(lane_of(s).op, S.OP_UNLOADED)
         self.assertEqual(lane_of(s).op_gen, 7)
 
+    def test_a_no_fault_reset_keeps_a_running_follower(self):
+        # OAMSM_CLEAR_ERRORS during a print sent the feeding unit only the
+        # no-fault clear; its follower kept running, so the lane keeps
+        # reading following instead of unknown.
+        sys0 = system(S.LaneState(op=S.OP_LOADED, group=GROUP, unit=BAY_A,
+                                  following=True,
+                                  direction=S.FOLLOWER_FORWARD))
+        w = world(loaded={BAY_A: True})
+        s, fx = S.reduce(sys0, S.ClearErrors(keep_following=frozenset({FPS})),
+                         w, now=1.0)
+        self.assertEqual(fx, [])
+        self.assertIs(lane_of(s).following, True)
+        self.assertEqual(lane_of(s).direction, S.FOLLOWER_FORWARD)
+        self.assertEqual(lane_of(s).unit, BAY_A)
+
+    def test_without_the_keep_the_resync_publishes_unknown(self):
+        sys0 = system(S.LaneState(op=S.OP_LOADED, group=GROUP, unit=BAY_A,
+                                  following=True))
+        s, _ = S.reduce(sys0, S.ClearErrors(), world(loaded={BAY_A: True}),
+                        now=1.0)
+        self.assertIsNone(lane_of(s).following)
+
+    def test_the_keep_never_invents_or_moves_a_follower(self):
+        w = world(loaded={BAY_B: True})
+        keep = S.ClearErrors(keep_following=frozenset({FPS}))
+        # The hub now proves another bay: unknown, as any resync.
+        s, _ = S.reduce(system(S.LaneState(op=S.OP_LOADED, group=GROUP,
+                                           unit=BAY_A, following=True)),
+                        keep, w, now=1.0)
+        self.assertIsNone(lane_of(s).following)
+        # A follower that was not known running is not made running.
+        for following in (False, None):
+            s, _ = S.reduce(system(S.LaneState(op=S.OP_LOADED, group=GROUP,
+                                               unit=BAY_B,
+                                               following=following)),
+                            keep, w, now=1.0)
+            self.assertIsNone(lane_of(s).following, following)
+        # An unconfirmed follower command stays unconfirmed.
+        s, _ = S.reduce(system(S.LaneState(
+            op=S.OP_LOADED, group=GROUP, unit=BAY_B, following=True,
+            uncertain_follower_units=(BAY_B,))), keep, w, now=1.0)
+        self.assertIsNone(lane_of(s).following)
+
     def test_resync_unloaded(self):
         sys0 = system(S.LaneState(op=S.OP_LOADED, unit=BAY_A))
         w = world(loaded={BAY_A: False, BAY_B: False})

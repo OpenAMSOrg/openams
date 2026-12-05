@@ -384,6 +384,12 @@ class ClearErrors:
     # still in flight: that op's own completion or deadline settles it. An
     # explicit OAMSM_CLEAR_ERRORS resyncs every lane.
     keep_in_flight: bool = False
+    # Lanes whose running forward follower the clear did not touch (no fault
+    # was latched on the lane's unit, so nothing was cleared there): they keep
+    # reading following through the resync instead of unknown. A Reset
+    # during a print otherwise left the feeding lane "unknown" until the
+    # print paused (about 31 s), while the unit kept following.
+    keep_following: frozenset = frozenset()
 
 @dataclass(frozen=True)
 class StagePlan:
@@ -617,6 +623,10 @@ def reduce(system, action, world, now):
                 lane = replace(lane, following=None,
                                uncertain_follower_units=
                                old.uncertain_follower_units)
+            elif (fps in action.keep_following and old.following is True
+                  and lane.op == OP_LOADED and lane.unit == old.unit):
+                lane = replace(lane, following=True,
+                               direction=old.direction)
             lanes[fps] = lane
         # Generic OpenAMS resync is not proof that firmware cleared a latched
         # MMU fault. Keep the physical latch until a separate verified clear.

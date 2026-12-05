@@ -58,6 +58,10 @@ HEAT_WAIT_POLL = 0.5
 # Delays before each further forward-follower retry (a try follows each);
 # the first try is immediate. Bounded: len + 1 tries in all.
 FOLLOWER_RETRY_BACKOFF = (5.0, 15.0, 45.0)
+# A forward follower the unit turned down during a print (Busy while it
+# still stops its previous follow, about 500 ms) is tried again this soon,
+# then on the backoff.
+FOLLOWER_BUSY_RETRY_S = 1.0
 # A Cortex Bridge refuses its firmware update while an AMS is busy, and an
 # armed follower on a loaded lane counts; the manager re-arms a stopped one
 # within seconds. OAMSM_UPDATE_HOLD keeps every follower off for the update;
@@ -3669,6 +3673,10 @@ class OAMSManager(oams_ext.ManagerHooks):
         active = [name for name in self._ordered_unit_names()
                   if name not in skipped]
         self._require_hardware_snapshot(gcmd, active)
+        # A unit with no fault latched gets only the no-fault (slot light)
+        # clear, which leaves its running follower alone on Cortex Bridge 78
+        # and later: such a lane keeps reading following through the resync.
+        faulted = {name for name in active if self._latched_faults(name)}
         still_latched = self._clear_unit_faults(gcmd, active)
         stuck = self._clear_stuck()
         for name in active:
@@ -3681,13 +3689,48 @@ class OAMSManager(oams_ext.ManagerHooks):
                 oam.clear_errors()
         # A new resolution of any unknown follower starts from a clean slate.
         self.__dict__.setdefault("_follower_gave_up", set()).clear()
-        self.runtime.dispatch(S.ClearErrors())
+        # Taken now, not before the clears: a fault clear can wait up to
+        # 20 s, and the lanes may have changed meanwhile.
+        keep_following = self._lanes_keeping_follower(
+            faulted | set(still_latched))
+        self.runtime.dispatch(S.ClearErrors(keep_following=keep_following))
         self.start_monitor()
         if skipped:
             gcmd.respond_info("OAMSM_CLEAR_ERRORS: skipped read-only %s; "
                               "it holds no error state to clear"
                               % ", ".join(skipped))
         return still_latched
+
+    def _lanes_keeping_follower(self, faulted):
+        """The LOADED lanes reading following that a Reset leaves following:
+        the unit had no fault latched (not in `faulted`), so it gets only
+        the no-fault clear; its clear keeps a running follower (not an
+        inline Follower, whose clear stops it); it sits behind a Cortex
+        Bridge (link_status); and it reports the follow itself right now
+        (domain motion_state 2, Cortex Bridge 78 and later, which keeps the
+        follow through a no-fault clear). Older bridges report a standing
+        follower as idle and keep the resync's unknown and re-arm."""
+        get_state = getattr(getattr(self, "runtime", None), "get_state", None)
+        if get_state is None:
+            return frozenset()
+        units = {getattr(oam, "oams_idx", None): (name, oam)
+                 for name, oam in self.oams.items()}
+        keep = set()
+        for fps, lane in get_state().lanes.items():
+            if (lane.op != S.OP_LOADED or lane.following is not True
+                    or lane.unit is None or lane.unit[0] not in units):
+                continue
+            name, oam = units[lane.unit[0]]
+            if name in faulted or self._latched_faults(name):
+                continue
+            caps = getattr(oam, "capabilities", None) or {}
+            domain = ((getattr(oam, "_telemetry", None) or {})
+                      .get("domain") or {})
+            if (getattr(oam, "clear_keeps_follower", False)
+                    and caps.get("link_status")
+                    and domain.get("motion_state") == 2):
+                keep.add(fps)
+        return frozenset(keep)
 
     def _latched_faults(self, name):
         """The codes of the faults latched on one unit that a fault clear can
@@ -4910,11 +4953,39 @@ class OAMSManager(oams_ext.ManagerHooks):
             if not getattr(unit, "has_reverse_follower", True):
                 # Refused at once, without sending (AMS_CAP_REVERSE_FOLLOWER=0).
                 raise gcmd.error(unit.REVERSE_FOLLOWER_REFUSAL)
+        # An explicit follower command supersedes a queued re-arm: an
+        # ENABLE=0 (_OAMS_ABORT's included) must never be undone by it. A
+        # refused forward enable queues a fresh one below.
+        self.__dict__.get("_follower_rearm", {}).pop(fps, None)
         # Through the store so LaneState.following/direction stay truthful.
         self.runtime.dispatch(S.Follow(fps, enable, direction))
         refusal = self._follower_refusal(lane.unit)
         if enable and refusal:
+            if direction == S.FOLLOWER_FORWARD:
+                retry = self._queue_print_follower_retry(fps, refusal)
+                if retry:
+                    refusal = "%s; %s" % (refusal, retry)
             raise gcmd.error(refusal)
+
+    def _queue_print_follower_retry(self, fps, refusal):
+        """A forward follower refused while a print runs (Busy while the unit
+        still stops its previous follow) must not leave the
+        printing lane silently off: hand it to the print re-arm loop, which
+        retries it with FOLLOWER_RETRY_BACKOFF and pauses the print with a
+        message if it never arms. Returns what the caller is told, or None
+        when no print runs."""
+        now = self.reactor.monotonic()
+        if not self._print_job_active(now):
+            return None
+        pending = self.__dict__.setdefault("_follower_rearm", {})
+        pending[fps] = {"tries": 0, "next": now + FOLLOWER_BUSY_RETRY_S,
+                        "print": True}
+        self.__dict__.setdefault("_follower_gave_up", set()).discard(fps)
+        logging.warning("OpenAMS: lane %s: forward follower refused during a"
+                        " print (%s); retrying in %.0f s", fps, refusal,
+                        FOLLOWER_BUSY_RETRY_S)
+        return ("OpenAMS retries it in %.0f s and pauses the print if it"
+                " cannot arm it" % FOLLOWER_BUSY_RETRY_S)
 
     cmd_UPDATE_HOLD_help = ("Hold every follower off for a Cortex Bridge "
                             "firmware update (ENABLE=1), or let them re-arm "
