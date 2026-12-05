@@ -384,7 +384,8 @@
         "heater_pct": 60,
         "fan_pct": 40,
         "fault": "none",
-        "adapter": null
+        "adapter": null,
+        "unload_first": false
       },
       "faults": [],
       "follower_uncertain": false

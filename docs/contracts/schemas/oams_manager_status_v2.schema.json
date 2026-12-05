@@ -910,6 +910,10 @@
                   ],
                   "description": "Whether the dryer's power adapter is connected; null where the unit does not report it."
                 },
+                "unload_first": {
+                  "type": "boolean",
+                  "description": "True while a loaded lane keeps this unit from drying (capabilities.dryer_requires_unloaded with a bay loaded or at the hub): the reason supported_actions omits dryer_start. Absent from an older host: read as false."
+                },
                 "vent": {
                   "type": "object",
                   "additionalProperties": false,

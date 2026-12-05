@@ -319,7 +319,11 @@ def build_device(u, lane):
         "capabilities": copy.deepcopy(u.caps), "capability_warnings": [],
         "bays": bays,
         "telemetry": telemetry,
-        "supported_actions": list(UNIT_ACTIONS[u.family]),
+        # A loaded lane that keeps the unit from drying withholds the start
+        # (oams.py:_supported_actions, dryer.unload_first).
+        "supported_actions": [a for a in UNIT_ACTIONS[u.family]
+                              if not (u.dryer and u.dryer.get("unload_first")
+                                      and a in ("dryer_start", "dryer_rotate"))],
         # ---- NEW-v2 (H1 unless noted)
         "identity": {"serial": SERIALS.get(u.name),
                      "firmware": u.caps.get("firmware_version"),
@@ -334,7 +338,8 @@ def build_device(u, lane):
 
 
 def make_dryer(state_name, state, target, remaining, heater_pct, fan_pct,
-               fault_name="none", fault=0, adapter=None, chamber=None):
+               fault_name="none", fault=0, adapter=None, chamber=None,
+               unload_first=False):
     raw = {"state": state, "fault": fault, "target_centic": int(target * 100),
            "heater_centic": int((target + 12) * 100) if heater_pct else 2600,
            "chamber_centic": int((chamber or 25) * 100), "humidity_mgm3": 6100,
@@ -348,7 +353,7 @@ def make_dryer(state_name, state, target, remaining, heater_pct, fan_pct,
            "vent_position_name": "open" if state else "closed"}
     return {"state": state_name, "target_c": float(target), "remaining_s": remaining,
             "heater_pct": heater_pct, "fan_pct": fan_pct, "fault": fault_name,
-            "adapter": adapter, "_raw": raw}
+            "adapter": adapter, "unload_first": unload_first, "_raw": raw}
 
 
 def lane(op="UNLOADED", group=None, unit=None, runout="idle", following=False,
@@ -619,7 +624,8 @@ def project_ui(status, unit_name):
                               else round(dryer["target_c"])),
                    "min": (dryer["remaining_s"] + 59) // 60,
                    "heat": dryer["heater_pct"], "fan": dryer["fan_pct"],
-                   "fault": dryer["fault"], "adapter": dryer["adapter"]}),
+                   "fault": dryer["fault"], "adapter": dryer["adapter"],
+                   "unload": dryer["unload_first"]}),
         "fault": faults[0] if faults else None, "nf": nf,
         # A unit with neither raw RFID (rfid false) nor its own tray reads
         # offers no rfid_scan (openams_ui._unit_actions).
@@ -767,7 +773,8 @@ def scenarios():
              unit_summary_tag("GFG99", "PETG", 0xFF000000, 230, 260),
              None]
     b.env = {"temp_c": 27.5, "rh_pct": 22.0, "source": "firmware"}
-    b.dryer = make_dryer("off", 0, 0, 0, 0, 0, chamber=27.5)
+    # Bay 1 is loaded: an AMS 2 Pro does not dry then (unload first).
+    b.dryer = make_dryer("off", 0, 0, 0, 0, 0, chamber=27.5, unload_first=True)
     b.dryer["target_c"] = None
     c = Unit("amsht", 2, "ams_ht")
     c.ready = [True]

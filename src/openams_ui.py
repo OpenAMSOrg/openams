@@ -122,7 +122,8 @@ def _dryer(device):
             "heater_pct": dryer.get("heater_pct"),
             "fan_pct": dryer.get("fan_pct"),
             "fault": dryer.get("fault", "none"),
-            "adapter": dryer.get("adapter")}
+            "adapter": dryer.get("adapter"),
+            "unload_first": bool(dryer.get("unload_first"))}
 
 
 def _unit_actions(device, dryer):
@@ -347,7 +348,8 @@ def project(status, unit_name):
                    "min": (None if remaining is None
                            else (remaining + 59) // 60),
                    "heat": dryer.get("heater_pct"), "fan": dryer.get("fan_pct"),
-                   "fault": dryer["fault"], "adapter": dryer.get("adapter")}),
+                   "fault": dryer["fault"], "adapter": dryer.get("adapter"),
+                   "unload": dryer["unload_first"]}),
         "fault": lane_faults[0] if lane_faults else None,
         "nf": nf,
         "act": _unit_actions(device, dryer),

@@ -226,7 +226,7 @@ no WP (unchanged):
 | `calibration.state` | enum `configured`, `calibrating`, `uncalibrated` | no | HC + HR | H1 | D7, derivation §5.4 |
 | `calibration.path_length_mm` | number | no | HC | H1 | the unit's shared `ptfe_length` in mm; with no shared length but every bay's own `ptfe_length_<i>` set (a config left from per-bay calibration), the longest of those; `0` when neither is configured (the sample config's `ptfe_length: 0`), never `null`: `calibration.state` is `uncalibrated` then |
 | `environment` | `{temp_c, rh_pct, source}` | yes | FW, or a host `[hdc1080]` sensor when the firmware has no environment query (`source: "hdc1080"`) | H1, F3 | §5.9 |
-| `dryer` | `{state, target_c, remaining_s, heater_pct, fan_pct, fault, adapter}` | yes: no dryer | FW | H1, H6, F2, F5 | §5.9 |
+| `dryer` | `{state, target_c, remaining_s, heater_pct, fan_pct, fault, adapter, unload_first}` | yes: no dryer | FW | H1, H6, F2, F5 | §5.9 |
 | `faults` | array of §4.8 | no | FW + HR | H1 | ARCHITECTURE §8.1; §5.7 |
 | `follower_uncertain` | bool | no | HR | H1 | **RESOLVED (review, C2 11):** true iff this unit appears in any lane's `LaneState.uncertain_follower_units` (`src/oams_state.py:93`) — a follower stop that was never confirmed. Safety-relevant; published because a UI must be able to show it even though the reducer never surfaces it as a fault |
 
@@ -640,6 +640,7 @@ its `identity.board` is `"oams-stm32f072"`.
 | `fan_pct` | number or null | % | `fan_permille / 10`; `null` under `AMS_CAP_HEATER_DUTY = 0` as for `heater_pct` |
 | `fault` | string | — | `telemetry.dryer.fault_name` (`src/oams.py:1428`), `none` when clear |
 | `adapter` | bool or null | — | whether the dryer's power adapter is connected, where the unit reports it; `null` elsewhere (H6). While it is `false`, `OAMS_DRYER_START` is refused and `supported_actions` omits `dryer_start` |
+| `unload_first` | bool | — | true while a loaded lane keeps the unit from drying: `capabilities.dryer_requires_unloaded` (an AMS 2 Pro) with a bay loaded or still at the hub. `OAMS_DRYER_START` is refused ("does not dry while filament is loaded") and `supported_actions` omits `dryer_start`; a UI says to unload the filament first instead of "not supported". `false` for every other unit. An older host does not send it: read it as `false` |
 | `vent` | object, only with `capabilities.dryer_vent_loop` | — | the dryer vent loop (C1 §4.4, Cortex Bridge firmware 10 or later): `position` (`telemetry.dryer.vent_position_name`: `unknown`, `closed`, `open`), `purging` (firmware 11: true while the unit's vents are open during a dry; firmware 10: while its loop held them open) and `ah_gm3` (`telemetry.dryer.humidity_gm3`, the chamber's absolute humidity; `null` while 0) |
 
 ### 4.8 `devices.<unit>.faults[]` — NEW-v2 (H1)
@@ -1231,7 +1232,7 @@ examples were produced by exactly such a function.
 | `bays[i].to` | int, only with `tr` `claimed_twice` (additive) | the other bay's slot id, as `bays[i].id` |
 | `groups[]` | `{n, b?, s?}` | every group on the unit's lane, and every empty group (no bays, so on no lane yet: any lane may fill it) by name only; members `b` (`"<unit>-<bay>"`, declared order) and one state letter per member `s` (`l`, `r`, `e`, `p`) only for groups holding one of this unit's bays. This is what the Groups screen and its "Add to group" sheet need (`display:docs/GROUPS.md`) |
 | `env` | `{t, rh}` or null | `environment.temp_c`, `rh_pct`, rounded to integers (the display model is integral, `display:src/model/mmu_model.h:118-121`) |
-| `dryer` | `{state, target, min, heat, fan, fault, adapter}` or null | `dryer`, with the target rounded and the remaining time in whole minutes, rounded up (`display:src/model/mmu_model.h:123-124`) |
+| `dryer` | `{state, target, min, heat, fan, fault, adapter, unload}` or null | `dryer`, with the target rounded and the remaining time in whole minutes, rounded up (`display:src/model/mmu_model.h:123-124`); `unload` is `dryer.unload_first` (absent from an older host: read as false) |
 | `fault` | `{sev, code, text, unit, bay, act}` or null | the most severe fault on the unit's lane (`stop` > `pause` > `info`, then first listed); `text` cut to 48 characters. The display model has one active error (`display:src/model/mmu_model.h:193-201`) |
 | `nf` | int | how many faults the lane has, including the one shown |
 | `act` | unit-level actions: `dryer_start`, `dryer_rotate` (the dryer start may turn the spools: offer a "Rotate spools while drying" choice and send `ROTATE=1`; listed only while no bay of the unit is loaded or at the hub and no print runs or is paused), `dryer_stop`, `clear_fault`, `rfid_scan`, and a klipper-mmu unit's `home` | `devices.<u>.supported_actions`; `load`, `unload`, and `calibrate_ptfe` travel per bay; engineering actions are dropped; `clear_errors` is always available (`src/oams.py:364`) and not listed. `home` (C3 §2 `OAMS_HOME`) is offered only where the family's selector kind has a selector to move (§4.4.1), so the `claymore_4` example carries it and `boxturtle_8` does not |
@@ -1247,7 +1248,7 @@ no capability logic of its own:
 | normal motion unavailable (`AMS_CAP_F1S_NORMAL_MOTION=0`) | `ready` false; no `l`, `u` or `c` in any `bays[].a`; bay states are only `e`/`r`/`x` (never `p` or `l`); `OAMSM_LOAD_FILAMENT`, `OAMSM_VALIDATE_LOAD`, `OAMS_LOAD_SPOOL`, `OAMS_UNLOAD_SPOOL` and `OAMS_CALIBRATE_PTFE_LENGTH` are refused at once with the reason (C3) |
 | PTFE calibration unavailable | no `c` in `bays[].a`; load and unload are unaffected |
 | no dryer (`AMS_DRYER=0`; always for an AMS 1) | `dryer` is `null`; `act` has no `dryer_start`/`dryer_stop`; the commands are refused with `"This unit has no dryer"` |
-| dryer present | `dryer` always carries all seven keys (`state`, `target`, `min`, `heat`, `fan`, `fault`, `adapter`), `"unknown"`/`"none"` before the first telemetry; `dryer_start` is listed only while a start is possible (heater control, adapter connected) |
+| dryer present | `dryer` always carries all eight keys (`state`, `target`, `min`, `heat`, `fan`, `fault`, `adapter`, `unload`), `"unknown"`/`"none"` before the first telemetry; `dryer_start` is listed only while a start is possible (heater control, adapter connected, no loaded lane on a unit that must be unloaded to dry). A UI that greys out the start says why: the adapter is unplugged (`adapter` false), else the filament must be unloaded first (`unload` true), else the unit does not support it |
 | no RFID reader and no tray reads (`tray_read`) | no `rfid_scan` in `act`; `OAMS_RFID_SCAN` is refused |
 | host sensor configuration / runtime PID tuning unavailable | nothing: `config_oams_*` and `oams_cmd_pid` are no-ops (C1 §4.10), and the PID actions are not published |
 
@@ -1294,16 +1295,16 @@ with `docs/contracts/tools/gen_examples.py` after the summary was removed):
 
 | Scenario | Bound unit | Bytes |
 |---|---|---|
-| idle | AMS 1 | 640 |
-| positioning | AMS 1 | 635 |
-| loading | AMS 1 | 676 |
-| loaded | AMS 1 | 638 |
-| runout_reload | AMS 1 | 671 |
-| error | AMS HT | 750 |
-| drying | AMS 2 Pro | 778 |
-| uncalibrated | AMS 1 | 572 |
-| multi_unit | AMS 2 Pro | 802 |
-| remote_unit | AMS 1 | 687 |
+| idle | AMS 1 | 711 |
+| positioning | AMS 1 | 706 |
+| loading | AMS 1 | 747 |
+| loaded | AMS 1 | 709 |
+| runout_reload | AMS 1 | 742 |
+| error | AMS HT | 777 |
+| drying | AMS 2 Pro | 805 |
+| uncalibrated | AMS 1 | 583 |
+| multi_unit | AMS 2 Pro | 814 |
+| remote_unit | AMS 1 | 758 |
 | **boxturtle_8** | **BoxTurtle, 8 lanes** | **956** |
 | claymore_4 | Claymore, 4 lanes (indexed selector) | 643 |
 
@@ -1319,11 +1320,11 @@ Three rules keep these under the limit, each grounded in a consumer: one fault
 plus a count (the display has one active error); no per-bay group tag (it follows
 from `groups[].b`); no `clear_errors` in `act` (always present).
 
-**Recomputed worst case: 992 bytes, now under budget.** The same scenario the
+**Recomputed worst case: 1007 bytes, under budget** (992 before the dryer's `unload` key, 2026-12-04). The same scenario the
 draft used to find 1263 bytes (an AMS 2 Pro with four linked Bambu Lab
 spools, the dryer running, a runout reload in flight with a stage, two
 faults, five groups on the lane) — rebuilt with `bays[i].sp` trimmed to
-`{id, src}` only — measures 992 bytes, 32 bytes of headroom. A pathological
+`{id, src}` only — measures 992 bytes, 1007 with the dryer's `unload` key: 17 bytes of headroom. A pathological
 case with many more groups sharing the lane (each contributing a name-only
 `{"n": "..."}` entry) can still push past 1 KB; §9 keeps that as a residual
 note, not a work item, since ARCHITECTURE's group-count expectations do not

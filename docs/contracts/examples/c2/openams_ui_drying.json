@@ -86,7 +86,8 @@
     "heat": 60,
     "fan": 40,
     "fault": "none",
-    "adapter": null
+    "adapter": null,
+    "unload": false
   },
   "fault": null,
   "nf": 0,

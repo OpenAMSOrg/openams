@@ -61,7 +61,8 @@
     "heat": 0,
     "fan": 100,
     "fault": "heater_overtemperature",
-    "adapter": null
+    "adapter": null,
+    "unload": false
   },
   "fault": {
     "sev": "stop",

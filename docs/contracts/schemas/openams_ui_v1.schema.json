@@ -431,6 +431,10 @@
                 "boolean",
                 "null"
               ]
+            },
+            "unload": {
+              "type": "boolean",
+              "description": "True while a loaded lane keeps this unit from drying (dryer_start is withheld for it): a UI says to unload the filament first. Absent from an older host: read as false."
             }
           }
         }

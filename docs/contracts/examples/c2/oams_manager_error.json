@@ -313,7 +313,8 @@
         "heater_pct": 0,
         "fan_pct": 100,
         "fault": "heater_overtemperature",
-        "adapter": null
+        "adapter": null,
+        "unload_first": false
       },
       "faults": [
         {

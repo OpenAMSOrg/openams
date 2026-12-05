@@ -93,12 +93,12 @@
     "heat": 0,
     "fan": 0,
     "fault": "none",
-    "adapter": null
+    "adapter": null,
+    "unload": true
   },
   "fault": null,
   "nf": 0,
   "act": [
-    "dryer_start",
     "dryer_stop",
     "clear_fault",
     "rfid_scan"

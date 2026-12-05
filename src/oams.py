@@ -941,6 +941,10 @@ class OAMS(oams_ext.UnitHooks):
             "fan_pct": None if fan is None else fan / 10,
             "fault": data.get("fault_name", "none"),
             "adapter": self._adapter_status(),
+            # True while a loaded lane keeps this unit from drying (a unit
+            # reporting AMS_CAP_DRYER_REQUIRES_UNLOADED, an AMS 2 Pro): the
+            # reason dryer_start is withheld, so a UI can say "unload first".
+            "unload_first": self._dryer_blocked_by_load() is not None,
         }
         if self.capabilities.get("dryer_vent_loop"):
             humidity = data.get("humidity_gm3")

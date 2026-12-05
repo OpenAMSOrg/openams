@@ -746,7 +746,6 @@
         "load",
         "unload",
         "follower",
-        "dryer_start",
         "dryer_stop",
         "clear_fault",
         "rfid_scan"
@@ -772,7 +771,8 @@
         "heater_pct": 0,
         "fan_pct": 0,
         "fault": "none",
-        "adapter": null
+        "adapter": null,
+        "unload_first": true
       },
       "faults": [],
       "follower_uncertain": false
@@ -968,7 +968,8 @@
         "heater_pct": 0,
         "fan_pct": 0,
         "fault": "none",
-        "adapter": null
+        "adapter": null,
+        "unload_first": false
       },
       "faults": [],
       "follower_uncertain": false

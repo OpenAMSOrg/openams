@@ -2,6 +2,13 @@
  "schema": 1,
  "packages": [
   {
+   "version": 80,
+   "file": "bridge-80.oac2",
+   "sha256": "28b9b50c10606e345bcf79a724a1826118369cd73ad6b6011babab476766169b",
+   "released": "2026-12-04",
+   "notes": "An unload now waits while an AMS is still confirming an error, so it fails with that error instead of reporting done and showing the error just after. When an AMS stops following without a fault (for example after a jam and its clear), the bridge brings the follow back by itself; if the AMS still does not feed, OpenAMS pauses the print with a message. The bridge reports an AMS that keeps following as following, so with this OpenAMS a Reset (Clear errors) with no fault latched no longer interrupts a running follow. Stopping a dryer no longer reads as a motion stop. The heater and fan percentages, which the bridge cannot measure on the AMS HT and the AMS 2 Pro, are no longer shown."
+  },
+  {
    "version": 76,
    "file": "bridge-76.oac2",
    "sha256": "fa95ac234e0a51aefc0349afc47c3811e330d94f5b39bfb3ee4af190302a359c",
