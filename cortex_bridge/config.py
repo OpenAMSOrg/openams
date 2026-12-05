@@ -57,6 +57,39 @@ def _bay_list(value: str, bays: int) -> str:
     return ", ".join([value] * bays)
 
 
+# Families whose bays all leave through one outlet: one ptfe_length serves
+# every bay (the plugin's oams.SHARED_PATH_FAMILIES).
+SHARED_PATH_FAMILIES = ("ams1", "ams2")
+
+
+def _ptfe_comment(family: str, bays: int, oams_idx: int) -> list:
+    """How ptfe_length is set, the same words for every unit: the AMS
+    measures it (bridge firmware 8 or later; older firmware answers the
+    command with how to set it by hand). It does not depend on what the
+    bridge reported when the unit was added, so an AMS added before a
+    firmware update gets the same comment as one added after it."""
+    if bays == 1:
+        return [
+            "# Let the AMS measure it, with someone watching, and again",
+            "# whenever the tubes change; the result is saved here:",
+            "#   OAMS_CALIBRATE_PTFE_LENGTH OAMS=%d SPOOL=0" % oams_idx,
+        ]
+    if family in SHARED_PATH_FAMILIES:
+        return [
+            "# One length for every bay: they share the AMS's path. Let the",
+            "# AMS measure it once, with someone watching, on any bay with",
+            "# filament (bays count from 0), and again whenever the tubes",
+            "# change; the result is saved here:",
+            "#   OAMS_CALIBRATE_PTFE_LENGTH OAMS=%d SPOOL=<bay>" % oams_idx,
+        ]
+    return [
+        "# Let the AMS measure each bay, with someone watching (bays count",
+        "# from 0), and again whenever the tubes change; the results are",
+        "# saved in this section:",
+        "#   OAMS_CALIBRATE_PTFE_LENGTH OAMS=%d SPOOL=<bay>" % oams_idx,
+    ]
+
+
 def render_unit(unit: dict, name: str, oams_idx: int) -> str:
     bays = max(1, int(unit.get("bays") or 1))
     family = unit.get("family") if unit.get("family") in UNIT_BASE_NAMES \
@@ -80,13 +113,7 @@ def render_unit(unit: dict, name: str, oams_idx: int) -> str:
         "# Filament path from this AMS to the extruder gears, in encoder",
         "# clicks (millimetres x %.2f). Loads are refused while it is 0." %
         CLICKS_PER_MM,
-    ] + ([
-        "# Leave it at 0 and let the AMS measure each bay, with someone",
-        "# watching: OAMS_CALIBRATE_PTFE_LENGTH OAMS=%d SPOOL=<bay>" % oams_idx,
-    ] if unit.get("ptfe_calibration") else [
-        "# Measure the path, then: python3 ~/openams/tools/cortex-bridge.py "
-        "ptfe <millimetres>",
-    ]) + [
+    ] + _ptfe_comment(family, bays, oams_idx) + [
         "ptfe_length: %d" % int(unit.get("ptfe_length") or 0),
         "current_target: 0.30",
         "current_kp: 0.375",

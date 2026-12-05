@@ -55,14 +55,24 @@ class ConfigWriterTests(unittest.TestCase):
         self.assertIn("source_oams: ams2", text)
         self.assertIn("oams_idx: 2", text)
 
-    def test_the_ptfe_comment_names_what_this_ams_accepts(self):
-        measures = dict(AMS2, ptfe_calibration=True)
-        text, _ = config.render_units([measures])
-        self.assertIn("OAMS_CALIBRATE_PTFE_LENGTH OAMS=1 SPOOL=<bay>", text)
-        self.assertNotIn("cortex-bridge.py ptfe", text)
-        text, _ = config.render_units([AMS2])
-        self.assertIn("cortex-bridge.py ptfe <millimetres>", text)
-        self.assertNotIn("OAMS_CALIBRATE_PTFE_LENGTH", text)
+    def test_the_ptfe_comment_is_the_calibration_for_every_unit(self):
+        # 2026-12-05, a customer: the AMS 2 Pro's comment said "measure each
+        # bay", the AMS HT's (added when the bridge did not report the
+        # calibration) said to measure by hand, and the calibration saves one
+        # length per AMS. Every unit now gets the calibration, and an AMS
+        # whose bays share the path says that one length serves them all.
+        for ams2 in (AMS2, dict(AMS2, ptfe_calibration=True)):
+            text, _ = config.render_units([ams2, HT])
+            self.assertNotIn("cortex-bridge.py ptfe", text)
+            self.assertNotIn("each bay", text)
+            self.assertIn("One length for every bay", text)
+            self.assertIn("OAMS_CALIBRATE_PTFE_LENGTH OAMS=1 SPOOL=<bay>", text)
+            self.assertIn("OAMS_CALIBRATE_PTFE_LENGTH OAMS=2 SPOOL=0", text)
+            self.assertEqual(text.count("the result is saved here"), 2)
+        # A unit of no known family keeps a length per bay.
+        text, _ = config.render_units([dict(AMS2, family="other")])
+        self.assertIn("measure each bay", text)
+        self.assertNotIn("One length", text)
 
     def test_the_next_step_follows_the_bridge_firmware(self):
         # Firmware 8 or later: the AMS measures, so no millimetres to convert.

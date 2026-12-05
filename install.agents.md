@@ -363,8 +363,9 @@ wired `[fps] pin:`.
   bridge for the toolhead board. Only if the human says that board is gone,
   comment it out (rule 6).
 
-Each AMS's `ptfe_length` comes from the human's measurement, converted with
-`cortex-bridge.py ptfe <millimetres>`. NEVER guess it. Then continue at 6.3.
+Leave each AMS's `ptfe_length` at 0 and NEVER guess it: the human lets the
+AMS measure it after the restart (section 9, PTFE length). Then continue at
+6.3.
 
 **OpenAMS boards on CAN:** you need one `canbus_uuid` per AMS unit
 (`[mcu oams_mcuN]`), plus one for the FPS board (`[mcu fps]`) unless the FPS
