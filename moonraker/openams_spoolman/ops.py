@@ -64,12 +64,17 @@ SPOOL_FIELDS = (("card_uids", "Card UIDs", "text"),
 FILAMENT_FIELDS = (("drying_temp", "Drying temperature", "integer"),
                    ("drying_time", "Drying time", "integer"),
                    ("variant", "Variant", "text"),
-                   ("filament_code", "Filament code", "text"))
+                   ("filament_code", "Filament code", "text"),
+                   ("orca_filament_id", "Orca filament ID", "text"))
 # The filament extra naming the manufacturer's filament code (for example a
 # Bambu filament code such as "GFB60"), which a unit that stores a per-bay
 # filament setting is given (C4 §7.5). Set by the user; never written by the
 # component.
 CODE_FIELD = "filament_code"
+# The filament extra naming the OrcaSlicer filament preset for the filament
+# (the preset's filament_id), published as the lane's filament_id in
+# lane_data (C4 §7.4.1). Set by the user; never written by the component.
+ORCA_FIELD = "orca_filament_id"
 
 
 def encode_extra(value):
@@ -906,6 +911,11 @@ def spool_summary(spool):
     code = decode_extra((filament.get("extra") or {}).get(CODE_FIELD))
     if isinstance(code, str) and code.strip():
         summary["filament_code"] = code.strip()
+    # The slicer preset id for the filament list (lane_data), present only
+    # when the user set one.
+    orca = decode_extra((filament.get("extra") or {}).get(ORCA_FIELD))
+    if isinstance(orca, str) and orca.strip():
+        summary["orca_filament_id"] = orca.strip()
     extra = spool.get("extra") or {}
     if decode_extra(extra.get("tray_uid")) or \
             _split_uids(decode_extra(extra.get("card_uids"))):

@@ -410,6 +410,7 @@ actual keys achieve.
 | `drying_temp` (extra) | filament | integer | °C, `tag.bambu.drying_temp_c` | on create | none (new; AFC_RFID has no drying-preset extra) |
 | `drying_time` (extra) | filament | integer | hours, `tag.bambu.drying_time_h` | on create | none (new) |
 | `filament_code` (extra) | filament | text | the manufacturer's filament code, for example a Bambu filament code such as `GFB60`: what a unit that stores a per-bay setting is given as `code` (§7.5). Up to 6 printable ASCII characters are used; anything else is ignored | never written by the component; set by the user | none (new) |
+| `orca_filament_id` (extra) | filament | text | the `filament_id` of the OrcaSlicer filament preset for this filament, for example a user preset's id: published as the lane's `filament_id` in `lane_data` (§7.4.1), so the slicer's sync picks that preset. Trimmed; empty is no value | never written by the component; set by the user | none (new) |
 | `variant` (extra) | filament | text | **AFC_RFID's behavior (RESOLVED, C4 7):** the tag's sub-type text, unmodified. Bambu tags carry `type` (e.g. "PLA") and `detailed` (e.g. "PLA Basic") but no separate sub-type field; the component writes `detailed` verbatim, the same source AFC_RFID uses when it has one | on create | `afc:AFC_RFID.py:238-239`, `:286-305` |
 | vendor `name` | vendor | — | the `tag_vendor` option, `"Bambu Lab"` by default, for Bambu tags (§5.3) | get-or-create | AFC_RFID takes the vendor from the tag (`afc:AFC_U1_rfid.py:949-951`); OpenAMS's Bambu decoder does not carry a vendor field, so the component names it for `tag.format == "bambu"` |
 
@@ -428,6 +429,7 @@ POST /v1/field/filament/drying_temp    {"name": "Drying temperature", "field_typ
 POST /v1/field/filament/drying_time    {"name": "Drying time", "field_type": "integer"}
 POST /v1/field/filament/variant        {"name": "Variant", "field_type": "text"}
 POST /v1/field/filament/filament_code  {"name": "Filament code", "field_type": "text"}
+POST /v1/field/filament/orca_filament_id {"name": "Orca filament ID", "field_type": "text"}
 ```
 Pattern and idempotency as `afc:AFC_RFID.py:241-284` (a POST is create-or-update,
 so a race is harmless). The display `name` strings are proposals.
@@ -687,7 +689,10 @@ nothing and registers no namespace).
   N = tool number + 1. The tool number is the digits ending the group name
   (`T3` is 3), else the group's position.
 - Each lane is `{"lane": "<tool number, a string>", "color": "#RRGGBB",
-  "material", "bed_temp", "nozzle_temp", "name", "vendor", "spool_id"}`.
+  "material", "bed_temp", "nozzle_temp", "name", "vendor", "spool_id"}`,
+  plus `"filament_id"` when the spool's filament has an `orca_filament_id`
+  extra (§5.1). OrcaSlicer picks the filament preset with that id; without
+  one it picks a system preset by material.
 - The bay that represents a group is the bay it has loaded on its lane, else
   its `next_bay`. Its linked spool supplies material, colour, name, vendor and
   id. `nozzle_temp` follows §7.4 (spool value, then the material table, then

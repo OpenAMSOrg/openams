@@ -68,20 +68,21 @@ class ExtraCodingTest(unittest.TestCase):
 
 
 class EnsureFieldsTest(unittest.TestCase):
-    def test_creates_the_seven_fields_then_is_idempotent(self):
+    def test_creates_the_eight_fields_then_is_idempotent(self):
         fake = A.FakeSpoolman()
         created = run(ops.ensure_fields(fake))
         self.assertEqual(set(created), {"card_uids", "tray_uid", "flow_k",
                                         "drying_temp", "drying_time", "variant",
-                                        "filament_code"})
+                                        "filament_code", "orca_filament_id"})
         self.assertEqual(run(ops.ensure_fields(fake)), [])
         self.assertEqual({f["key"] for f in fake.fields["spool"]},
                          {"card_uids", "tray_uid", "flow_k"})
         self.assertEqual({f["key"] for f in fake.fields["filament"]},
                          {"drying_temp", "drying_time", "variant",
-                          "filament_code"})
+                          "filament_code", "orca_filament_id"})
         types = {f["key"]: f["field_type"] for f in fake.fields["filament"]}
         self.assertEqual(types["filament_code"], "text")
+        self.assertEqual(types["orca_filament_id"], "text")
         types = {f["key"]: f["field_type"] for f in fake.fields["spool"]}
         self.assertEqual(types["flow_k"], "float")
 

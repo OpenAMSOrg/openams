@@ -821,6 +821,19 @@ class LaneDataTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.lanes["lane3"]["material"], "")
         self.assertEqual(h.lanes["lane3"]["lane"], "2")
 
+    async def test_the_orca_filament_id_extra_becomes_the_filament_id(self):
+        api = A.FakeSpoolman()
+        a, b, groups = await self._basic(api)
+        spool = await api.request("GET", "/v1/spool/%d" % a)
+        await api.request(
+            "PATCH", "/v1/filament/%d" % spool["filament"]["id"],
+            body={"extra": {"orca_filament_id": '" P1234 "'}})
+        status = self._status({"solo-0": a, "duo-0": b}, groups)
+        h = await self._harness(status, api=api)
+        self.assertEqual(h.lanes["lane1"]["filament_id"], "P1234")
+        # A filament without the extra publishes no filament_id.
+        self.assertNotIn("filament_id", h.lanes["lane2"])
+
     async def test_the_loaded_bay_wins_over_the_next_bay(self):
         api = A.FakeSpoolman()
         a, b, groups = await self._basic(api)

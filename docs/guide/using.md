@@ -277,6 +277,12 @@ none, to create one. It never changes a spool Spoolman already has.
   editor shows at once; Spoolman's page is re-read about once a minute while
   any bay is linked, and the display, the bay's temperature and the slicer's
   filament list follow without the tag being read again.
+- **Your own slicer preset.** OrcaSlicer's filament sync picks a system
+  preset by material unless it is told which preset to use. Put the preset's
+  `filament_id` (in a user preset's JSON file) in the filament's
+  **`Orca filament ID`** extra field in Spoolman (`orca_filament_id`, created
+  by OpenAMS), and the sync picks that preset for every spool of the
+  filament.
 - **A material that is not on the list.** The spool editor's **Material**
   list holds the common types and every material your Spoolman already has, so
   a type you added once is one choice from then on, on every display. On the
