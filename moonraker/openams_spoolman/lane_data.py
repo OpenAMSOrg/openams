@@ -91,5 +91,9 @@ def build(oams, bay_summary, material_temps=None):
                 "name": str(summary.get("name") or material),
                 "vendor": str(summary.get("vendor") or ""),
                 "spool_id": summary.get("spool_id")})
+            # OrcaSlicer picks the filament preset whose filament_id this
+            # is; without it, a system preset chosen by material.
+            if summary.get("orca_filament_id"):
+                lane["filament_id"] = str(summary["orca_filament_id"])
         lanes["lane%d" % (tool + 1)] = lane
     return lanes
