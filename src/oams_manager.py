@@ -2447,7 +2447,10 @@ class OAMSManager(oams_ext.ManagerHooks):
             if reason is None and new_failure:
                 reason = getattr(oam, "forward_follower_failed", None) or \
                     "the unit's forward follower stopped"
-            if reason is None:
+            if reason is None and self._runout_stills_unit(lane):
+                # The window starts afresh once the runout is over.
+                progress.pop(fps, None)
+            elif reason is None:
                 reason = self._unit_not_feeding(fps, name, oam, now)
             recent = self.__dict__.setdefault("_unit_fault_pause_at", {})
             if reason is not None and \
@@ -2456,6 +2459,23 @@ class OAMSManager(oams_ext.ManagerHooks):
                 # latch it leads to, before the first PAUSE has run, is one.
                 recent[fps] = now
                 self._pause_for_unit_fault(fps, lane, name, oam, reason)
+
+    @staticmethod
+    def _runout_stills_unit(lane):
+        """Whether a runout keeps the lane's unit encoder still on purpose,
+        so the extruder advancing is the runout working, not a unit that is
+        not feeding (reported 2026-12-14: every coast paused as not feeding
+        about every 100 mm). PAUSING feeds the last PAUSE_DISTANCE from an
+        emptied hub; COASTING has stopped the follower so the print uses the
+        tail in the tube; LOADING loads the spare (the lane's unit stays the
+        empty one until it is loaded; the load has its own deadline). Each
+        ends by distance or deadline. A coast whose follower stop went
+        unconfirmed (following None) never reloads or pauses at the end of
+        the tube, so there the check stays on: it is what stops that print
+        running dry."""
+        if lane.runout in (S.RUNOUT_PAUSING, S.RUNOUT_LOADING):
+            return True
+        return lane.runout == S.RUNOUT_COASTING and lane.following is False
 
     def _unit_not_feeding(self, fps, name, oam, now):
         """The reason to pause when the extruder has advanced
