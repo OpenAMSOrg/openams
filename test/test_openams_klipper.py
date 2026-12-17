@@ -233,6 +233,8 @@ class Printer:
         # Set to (target, temperature) to make the next G28 cool the extruder
         # the way a homing override that runs a probe calibration does.
         self.homing_cools = None
+        # Set by a test to stand for Klipper after an emergency stop.
+        self.shutdown = False
         self.reactor.on_pause = self.heat_up
         for command in ("G0", "G1", "G4", "G90", "M400", "M83",
                         "SET_STEPPER_ENABLE", "SAVE_GCODE_STATE", "RESTORE_GCODE_STATE",
@@ -269,6 +271,9 @@ class Printer:
         self.record(command)
         values = self.objects[command.get("SENSOR")].values
         values.update(temperature=command.get_float("MINIMUM"), can_extrude=True)
+
+    def is_shutdown(self):
+        return self.shutdown
 
     def heat_up(self, now):
         """Time passes during a heat wait: every heater reaches its target."""
@@ -1736,6 +1741,25 @@ def test_a_stop_during_the_heat_wait_fails_the_heat_step_and_restores_the_heater
     printer.reactor.on_pause = printer.heat_up
     printer.gcode.run_script("OPENAMS_UNLOAD")
     assert unit.current_spool is None
+
+
+def test_a_shutdown_during_the_heat_wait_ends_the_wait(setup):
+    # An emergency stop turns the heater off: the wait must end instead of
+    # polling forever and holding the G-code queue (and FIRMWARE_RESTART).
+    printer, manager, unit = setup(loaded=0)
+    cold_extruder(printer)
+    pauses = []
+
+    def emergency_stop(now):
+        pauses.append(now)
+        assert len(pauses) < 5, "the heat wait kept polling after the shutdown"
+        printer.shutdown = True
+    printer.reactor.on_pause = emergency_stop
+    with pytest.raises(printer.command_error, match="shut down"):
+        printer.gcode.run_script("OPENAMS_UNLOAD")
+    assert len(pauses) == 1
+    assert not [c for c in printer.trace if c.startswith("G1")]
+    assert unit.current_spool == 0
 
 
 def test_a_stop_requested_before_a_later_step_stops_at_that_boundary(setup):
