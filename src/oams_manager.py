@@ -3222,6 +3222,11 @@ class OAMSManager(oams_ext.ManagerHooks):
             self._heat_waiting.add(fps)
         try:
             while True:
+                # An emergency stop turns the heater off, so the wait would
+                # never end and would keep the G-code queue (FIRMWARE_RESTART
+                # included) blocked; stock TEMPERATURE_WAIT stops here too.
+                if self.printer.is_shutdown():
+                    raise gcmd.error("OAMSM_HEAT_WAIT: the printer is shut down")
                 if fps is not None and fps in self._stop_requested:
                     self._apply_stop(fps)
                     raise gcmd.error(STOPPED_TEXT)
