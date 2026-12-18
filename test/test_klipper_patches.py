@@ -376,8 +376,14 @@ class InstallShKlipperPatchTests(HelperTestCase):
         self.gitconfig.write_text(
             '[user]\nname = Installer Test\nemail = installer@example.invalid\n'
             '[url "file://%s"]\ninsteadOf = %s\n' % (self.remote, GCO_URL))
+        # Never the real home: install.sh defaults ~/mainsail, ~/printer_data/logs,
+        # ~/klipper, ~/Spoolman ... to $HOME, and on a printer those are live (an
+        # uninstall here restored ~/mainsail.stock over the OpenAMS Mainsail).
+        self.home = self.root / "home"
+        self.home.mkdir(exist_ok=True)
         self.env = dict(
             os.environ,
+            HOME=str(self.home),
             OPENAMS_NO_SERVICE="1",
             NO_TAGLIB_DOWNLOAD="1",
             OPENAMS_TAGLIB_PATH="/nonexistent/taglib",

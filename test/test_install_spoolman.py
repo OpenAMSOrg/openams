@@ -240,8 +240,14 @@ class EnsurePgConfigTests(unittest.TestCase):
         self.tmpdir.mkdir()
         self.snapshot = self.root / "snapshot"
         self.bash = shutil.which("bash")
+        # Never the real home: install.sh defaults ~/mainsail, ~/printer_data/logs,
+        # ~/klipper, ~/Spoolman ... to $HOME, and on a printer those are live (an
+        # uninstall here restored ~/mainsail.stock over the OpenAMS Mainsail).
+        self.home = self.root / "home"
+        self.home.mkdir(exist_ok=True)
         self.env = dict(
             os.environ,
+            HOME=str(self.home),
             PATH=str(self.bindir) + os.pathsep + self.path_without_pg_config(),
             TMPDIR=str(self.tmpdir),
             FAKE_CALLS=str(self.calls),
