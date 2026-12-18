@@ -56,8 +56,14 @@ class InstallShTests(unittest.TestCase):
             '[url "file://%s"]\ninsteadOf = %s\n'
             '[url "file://%s"]\ninsteadOf = %s\n'
             % (self.remote, GCO_URL, self.taglib_remote, TAGLIB_URL))
+        # Never the real home: install.sh defaults ~/mainsail, ~/printer_data/logs,
+        # ~/klipper, ~/Spoolman ... to $HOME, and on a printer those are live (an
+        # uninstall here restored ~/mainsail.stock over the OpenAMS Mainsail).
+        self.home = self.root / "home"
+        self.home.mkdir(exist_ok=True)
         self.env = dict(
             os.environ,
+            HOME=str(self.home),
             OPENAMS_NO_SERVICE="1",
             OPENAMS_SPOOLMAN_INFO_URL="file:///nonexistent/openams-spoolman",
             MOONRAKER_PATH=str(self.moonraker),
