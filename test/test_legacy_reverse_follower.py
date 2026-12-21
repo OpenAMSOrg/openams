@@ -112,6 +112,56 @@ class LegacyReverseFollowerTests(unittest.TestCase):
         self.assertIn("did not confirm the reverse follower", result.reason)
 
 
+def no_spool(o):
+    o._apply_action_status({"action": oams.OAMS_STATUS_STOPPED,
+                            "code": oams.OAMS_OP_CODE_NO_SPOOL_IN_BAY,
+                            "value": 0})
+
+
+class NoSpoolRefusalTests(unittest.TestCase):
+    """The firmware refuses a follower enable with no spool detected as a
+    STOPPED status with NO_SPOOL_IN_BAY, not the requested direction."""
+
+    def test_a_legacy_unit_refusing_a_reverse_enable_is_a_refusal(self):
+        o = make_legacy_unit()
+        o.reactor.on_pause = lambda: no_spool(o)
+        result = reverse(o)
+        self.assertIsNotNone(result)
+        self.assertTrue(result.follower_refused)
+        self.assertIn("refused the reverse follower (no spool present",
+                      result.reason)
+        self.assertFalse(o._follower_replies_seen)
+
+    def test_a_legacy_unit_refusing_a_forward_enable_is_a_refusal(self):
+        o = make_legacy_unit()
+        o.reactor.on_pause = lambda: no_spool(o)
+        result = o.set_oams_follower(1, oams.FOLLOWER_FORWARD)
+        self.assertIsNotNone(result)
+        self.assertIn("refused the forward follower (no spool present",
+                      result.reason)
+
+    def test_a_c1_unit_refusing_is_told_at_once_not_as_unconfirmed(self):
+        o = make_legacy_unit()
+        o.protocol_version = 3
+        pauses = []
+
+        def answer():
+            pauses.append(1)
+            no_spool(o)
+        o.reactor.on_pause = answer
+        result = reverse(o)
+        self.assertIn("no spool present", result.reason)
+        self.assertNotIn("did not confirm", result.reason)
+        self.assertEqual(len(pauses), 1)
+
+    def test_a_stopped_success_is_still_not_an_enable_answer(self):
+        o = make_legacy_unit()
+        o.reactor.on_pause = lambda: o._apply_action_status(
+            {"action": oams.OAMS_STATUS_STOPPED,
+             "code": oams.OAMS_OP_CODE_SUCCESS, "value": 0})
+        self.assertIsNone(reverse(o))   # legacy silence: accepted as before
+
+
 class ResetClearsFollowerFailureTests(unittest.TestCase):
 
     def test_clear_errors_forgets_the_stopped_reverse_follower(self):

@@ -3247,7 +3247,8 @@ class OAMS(oams_ext.UnitHooks):
             while True:
                 reply = self._follower_reply
                 if reply is not None:
-                    if action is None or reply["action"] == action:
+                    if (action is None or reply["action"] == action
+                            or self._no_spool_refusal(reply, action)):
                         return reply
                     self._follower_reply = None  # not this request's answer
                     continue
@@ -3260,6 +3261,19 @@ class OAMS(oams_ext.UnitHooks):
                     return self._NO_WAIT
         finally:
             self._follower_waiting = False
+
+    @staticmethod
+    def _no_spool_refusal(reply, action):
+        """Whether `reply` refuses a follower enable for `action` because
+        the unit detects no spool: the mainboard firmware answers that with
+        a STOPPED status, not the requested direction (it sends nothing for
+        an accepted request). Without this the refusal went unread: a legacy
+        unit's enable read as accepted, a C1 unit's reverse enable as
+        unconfirmed after the full wait."""
+        return (action in (OAMS_STATUS_FORWARD_FOLLOWING,
+                           OAMS_STATUS_REVERSE_FOLLOWING)
+                and reply["action"] == OAMS_STATUS_STOPPED
+                and reply["code"] == OAMS_OP_CODE_NO_SPOOL_IN_BAY)
 
     def _follower_failure_detail(self, code, value):
         """A follower refusal or failure in words: the unit's reason when it
