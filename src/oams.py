@@ -234,8 +234,11 @@ class OAMS(oams_ext.UnitHooks):
     # _lanes_keeping_follower). An inline Follower's clear stops it.
     clear_keeps_follower = True
     _follower_reply = None
-    # Whether this firmware has answered a follower request (a C1 firmware,
-    # protocol_version set, always does, C1 §4.2).
+    # Whether this firmware has confirmed a follower request (a C1 firmware,
+    # protocol_version set, always does, C1 §4.2). Only a success counts: a
+    # legacy unit (the STM32F072 board) that sends no reply to an accepted
+    # request can still refuse one BUSY, and that refusal must not make every
+    # later unanswered reverse follower read as unconfirmed.
     _follower_replies_seen = False
     # True while set_oams_follower waits for its reply; a reverse follower
     # failure that arrives outside that wait is the running follower failing.
@@ -2760,6 +2763,10 @@ class OAMS(oams_ext.UnitHooks):
         # be sent again is not sent, nor a completion held for its hub check.
         self._drop_held_load()
         self._drop_hub_hold()
+        # A reverse follower failure belongs to the unload it stopped: once
+        # that unload is reset (or abandoned), it must not stop the next one
+        # at its first OAMSM_CHECK_STOP.
+        self.follower_failed = None
         self._gen_queue.clear()
         self._active_action = None
         self._active_gen = None
@@ -4668,7 +4675,8 @@ class OAMS(oams_ext.UnitHooks):
                 # refusal. It is not an op completion.
                 self._follower_reply = {"action": action, "code": code,
                                         "value": params.get("value")}
-                self._follower_replies_seen = True
+                if code == OAMS_OP_CODE_SUCCESS:
+                    self._follower_replies_seen = True
                 # A reverse follower failure nobody is waiting for: the
                 # follower that was acknowledged has stopped (Cortex Bridge
                 # 15 reports a later failure of the same request this way).
