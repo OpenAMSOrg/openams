@@ -735,6 +735,18 @@ class BayFilamentTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pushes), 2)
         self.assertEqual(pushes[0], pushes[1])
 
+    async def test_a_klipper_restart_reads_which_extruders_are_nonlinear(self):
+        h = await self._linked(A.FakeSpoolman())
+        h.klippy_apis.query_result = {"configfile": {"settings": {
+            "extruder": {"pressure_advance_model": "recipr"},
+            "extruder1": {"pressure_advance": 0.04}}}}
+        await h.component._handle_klippy_ready()
+        self.assertEqual(h.component.active._nonlinear, {"extruder"})
+        # A config that cannot be read is linear everywhere.
+        h.klippy_apis.query_result = None
+        await h.component._handle_klippy_ready()
+        self.assertEqual(h.component.active._nonlinear, set())
+
 
 class LaneDataTest(unittest.IsolatedAsyncioTestCase):
     """The ``lane_data`` namespace OrcaSlicer syncs its filaments from."""

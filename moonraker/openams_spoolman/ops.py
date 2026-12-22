@@ -60,12 +60,20 @@ GENERIC_VENDOR = "Generic"
 # The extra fields the component requires, C4 §5.2: (key, display name, type).
 SPOOL_FIELDS = (("card_uids", "Card UIDs", "text"),
                 ("tray_uid", "Tray UID", "text"),
-                ("flow_k", "Flow K", "float"))
+                ("flow_k", "Flow K", "float"),
+                ("pa_offset", "PA nonlinear offset", "float"),
+                ("pa_velocity", "PA linearization velocity", "float"))
 FILAMENT_FIELDS = (("drying_temp", "Drying temperature", "integer"),
                    ("drying_time", "Drying time", "integer"),
                    ("variant", "Variant", "text"),
                    ("filament_code", "Filament code", "text"),
                    ("orca_filament_id", "Orca filament ID", "text"))
+# The spool extras that carry its pressure advance (C4 §7.2), as (key,
+# SET_PRESSURE_ADVANCE parameter): the linear value, and Kalico's nonlinear
+# offset and linearization velocity. Set by the user; never written by the
+# component.
+PA_FIELDS = (("flow_k", "ADVANCE"), ("pa_offset", "OFFSET"),
+             ("pa_velocity", "VELOCITY"))
 # The filament extra naming the manufacturer's filament code (for example a
 # Bambu filament code such as "GFB60"), which a unit that stores a per-bay
 # filament setting is given (C4 §7.5). Set by the user; never written by the
@@ -867,6 +875,51 @@ def flow_k_of(spool):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return value
+
+
+def _pa_number(value):
+    """A usable pressure advance parameter, or None: a number, not a bool,
+    finite and not negative (Kalico refuses a negative ADVANCE or OFFSET,
+    and a negative VELOCITY has no meaning)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")) or value < 0:
+        return None
+    return value
+
+
+def nonlinear_pa_extruders(settings):
+    """The extruders whose config names a nonlinear pressure advance model
+    (Kalico's ``pressure_advance_model: tanh`` or ``recipr``, C4 §7.2), as a
+    set of section names, from the ``configfile.settings`` Klipper reports.
+    Stock Klipper has no such option, so every extruder there is linear."""
+    found = set()
+    for section, options in (settings or {}).items():
+        if not isinstance(options, dict) or \
+                not str(section).startswith("extruder"):
+            continue
+        model = str(options.get("pressure_advance_model") or "linear")
+        if model.strip().lower() != "linear":
+            found.add(section)
+    return found
+
+
+def pa_params(spool):
+    """The SET_PRESSURE_ADVANCE parameters for a spool (C4 §7.2), in order,
+    as ``[(name, value), ...]``; empty when there is nothing to apply.
+
+    ADVANCE, OFFSET and VELOCITY are the spool's ``flow_k``, ``pa_offset``
+    and ``pa_velocity`` extras, each only when set: a spool with ``flow_k``
+    alone gets ADVANCE alone, as on a printer without Kalico's nonlinear
+    models.
+    """
+    extra = (spool or {}).get("extra") or {}
+    params = []
+    for key, name in PA_FIELDS:
+        value = _pa_number(decode_extra(extra.get(key)))
+        if value is not None:
+            params.append((name, value))
+    return params
 
 
 def spool_summary(spool):
