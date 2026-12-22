@@ -578,18 +578,24 @@ first status after Klipper restarted finds the lane loaded (Klipper set its
 pressure advance back from its config): run `SET_PRESSURE_ADVANCE
 EXTRUDER=<lanes_by_fps.<l>.extruder>` with `ADVANCE=` the linked spool's
 `flow_k` extra, and `OFFSET=` and `VELOCITY=` its `pa_offset` and
-`pa_velocity` extras. Each parameter is sent only if its extra holds a
-number ≥ 0 (Kalico refuses a negative ADVANCE or OFFSET); an empty,
-non-numeric or negative value is left out. With none of them set, nothing
-runs. Kalico refuses the whole command for a nonzero OFFSET with a VELOCITY
-that is not positive, so a `pa_velocity` of 0 next to a nonzero `pa_offset`
-is not sent, with a warning; Kalico then keeps the velocity it has. OFFSET and VELOCITY are Kalico's nonlinear models
-(`pressure_advance_model: tanh` or `recipr`). They are sent only to an
-extruder whose config (`configfile.settings`, read when Klipper is ready)
-names a model other than `linear`; any other extruder, and every extruder
-on stock Klipper, gets `ADVANCE=` alone, and a spool that sets a nonzero
-`pa_offset` or `pa_velocity` for it logs a warning. A spool that names OFFSET should name VELOCITY too, or
-Kalico keeps the velocity it had (ARCHITECTURE §6.3 step 4;
+`pa_velocity` extras. An extra counts only if it holds a number ≥ 0 (Kalico
+refuses a negative ADVANCE or OFFSET); an empty, non-numeric or negative
+value is unset. With none of them set, nothing runs.
+
+OFFSET and VELOCITY are Kalico's nonlinear models (`pressure_advance_model:
+tanh` or `recipr`). They are sent only to an extruder whose config
+(`configfile.settings`, read when Klipper is ready) names a model other than
+`linear`; any other extruder, and every extruder on stock Klipper, gets
+`ADVANCE=` alone, and a spool that sets a nonzero `pa_offset` or
+`pa_velocity` for it logs a warning. A nonlinear extruder always gets all
+three: Kalico keeps what a command leaves out, which would be the previous
+spool's value, so what the spool does not set is sent from the extruder's
+config (`linear_advance`, `nonlinear_offset`, `linearization_velocity`; 0
+when unset). Kalico refuses the whole command for a nonzero OFFSET with a
+VELOCITY that is not positive: the config's velocity is then sent, or, when
+that is not positive either, `OFFSET=0`, so ADVANCE still applies; a value
+of the spool's replaced this way logs a warning
+(ARCHITECTURE §6.3 step 4;
 **RESOLVED, C4 1/2: `flow_k` is a spool extra, read per the currently-linked
 spool, not a filament-level `pressure_advance`**).
 

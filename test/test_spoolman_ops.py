@@ -116,14 +116,15 @@ class NonlinearPaExtrudersTest(unittest.TestCase):
             "extruder2": {"pressure_advance_model": "TANH"},
             "extruder_stepper belt": {},
             "printer": {"pressure_advance_model": "recipr"}}
+        none = {"ADVANCE": 0.0, "OFFSET": 0.0, "VELOCITY": 0.0}
         self.assertEqual(ops.nonlinear_pa_extruders(settings),
-                         {"extruder", "extruder2"})
+                         {"extruder": none, "extruder2": none})
 
     def test_stock_klipper_and_nothing_are_linear(self):
         self.assertEqual(ops.nonlinear_pa_extruders(
-            {"extruder": {"pressure_advance": 0.04}}), set())
-        self.assertEqual(ops.nonlinear_pa_extruders(None), set())
-        self.assertEqual(ops.nonlinear_pa_extruders({}), set())
+            {"extruder": {"pressure_advance": 0.04}}), {})
+        self.assertEqual(ops.nonlinear_pa_extruders(None), {})
+        self.assertEqual(ops.nonlinear_pa_extruders({}), {})
 
 
 class EnsureFieldsTest(unittest.TestCase):

@@ -402,13 +402,14 @@ class OpenAmsSpoolman(object):
             self._warn_lane_data(error)
 
     async def _query_nonlinear(self):
-        """The extruders configured with a nonlinear PA model (C4 §7.2);
-        none when Klipper's config cannot be read."""
+        """The extruders configured with a nonlinear PA model and their
+        configured values (C4 §7.2); none when Klipper's config cannot be
+        read."""
         try:
             result = await self.klippy_apis.query_objects(
                 {"configfile": ["settings"]})
         except Exception:
-            return set()
+            return {}
         configfile = result.get("configfile") if isinstance(result, dict) \
             else None
         settings = configfile.get("settings") \

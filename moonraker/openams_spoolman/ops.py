@@ -74,6 +74,11 @@ FILAMENT_FIELDS = (("drying_temp", "Drying temperature", "integer"),
 # component.
 PA_FIELDS = (("flow_k", "ADVANCE"), ("pa_offset", "OFFSET"),
              ("pa_velocity", "VELOCITY"))
+# The same parameters as an extruder's config names them for Kalico's
+# nonlinear models.
+PA_CONFIG_OPTIONS = (("ADVANCE", "linear_advance"),
+                     ("OFFSET", "nonlinear_offset"),
+                     ("VELOCITY", "linearization_velocity"))
 # The filament extra naming the manufacturer's filament code (for example a
 # Bambu filament code such as "GFB60"), which a unit that stores a per-bay
 # filament setting is given (C4 §7.5). Set by the user; never written by the
@@ -890,18 +895,40 @@ def _pa_number(value):
 
 def nonlinear_pa_extruders(settings):
     """The extruders whose config names a nonlinear pressure advance model
-    (Kalico's ``pressure_advance_model: tanh`` or ``recipr``, C4 §7.2), as a
-    set of section names, from the ``configfile.settings`` Klipper reports.
-    Stock Klipper has no such option, so every extruder there is linear."""
-    found = set()
+    (Kalico's ``pressure_advance_model: tanh`` or ``recipr``, C4 §7.2), from
+    the ``configfile.settings`` Klipper reports, as ``{section name: {"ADVANCE":
+    ..., "OFFSET": ..., "VELOCITY": ...}}`` with each extruder's configured
+    values (0 when unset, Kalico's default). Stock Klipper has no such option,
+    so every extruder there is linear."""
+    found = {}
     for section, options in (settings or {}).items():
         if not isinstance(options, dict) or \
                 not str(section).startswith("extruder"):
             continue
         model = str(options.get("pressure_advance_model") or "linear")
         if model.strip().lower() != "linear":
-            found.add(section)
+            found[section] = dict(
+                (name, _pa_number(options.get(option)) or 0.0)
+                for name, option in PA_CONFIG_OPTIONS)
     return found
+
+
+def nonlinear_pa_params(params, config):
+    """All three parameters for a nonlinear extruder (C4 §7.2), from a
+    spool's ``params`` and the extruder's ``config`` values.
+
+    Kalico keeps whatever a command leaves out, which would be the previous
+    spool's, so what this spool does not set comes from the config. Kalico
+    also refuses the whole command for a nonzero OFFSET without a positive
+    VELOCITY: the config's velocity stands in, and when that is not positive
+    either the OFFSET is sent as 0, so ADVANCE is still applied."""
+    values = dict(config)
+    values.update(params)
+    if values["OFFSET"] > 0 and values["VELOCITY"] <= 0:
+        values["VELOCITY"] = config["VELOCITY"]
+        if values["VELOCITY"] <= 0:
+            values["OFFSET"] = 0.0
+    return [(name, values[name]) for _, name in PA_FIELDS]
 
 
 def pa_params(spool):

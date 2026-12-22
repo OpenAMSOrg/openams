@@ -8,7 +8,8 @@
 # lane loads, runout-reloads onto another bay, or is found loaded after
 # Klipper restarted. OFFSET and VELOCITY go only to an extruder whose config
 # names a nonlinear model (Kalico); any other gets ADVANCE alone, with a
-# warning when the spool names a nonzero offset or velocity. It never stores
+# warning when the spool names a nonzero offset or velocity. A nonlinear one
+# gets its config values for what the spool leaves out. It never stores
 # the link (the host owns it, C4 §1) and never raises out of ``on_status``.
 
 import logging
@@ -39,9 +40,10 @@ class ActiveSpool(object):
         self._active = _UNSET if seed is None else seed
         self._seeded = seed is not None
         self._lanes = {}        # lane name -> {"op", "unit"} of the last status
-        # Extruders whose config names a nonlinear PA model; until Klipper
-        # reports its config, none (ADVANCE alone is safe on every model).
-        self._nonlinear = set()
+        # Extruders whose config names a nonlinear PA model, with their
+        # configured values; until Klipper reports its config, none (ADVANCE
+        # alone is safe on every model).
+        self._nonlinear = {}
 
     @property
     def active(self):
@@ -49,9 +51,10 @@ class ActiveSpool(object):
         return None if self._active is _UNSET else self._active
 
     def set_nonlinear_extruders(self, extruders):
-        """The extruders whose config names a nonlinear PA model (C4 §7.2),
-        as ``ops.nonlinear_pa_extruders`` reads them from Klipper's config."""
-        self._nonlinear = set(extruders or ())
+        """The extruders whose config names a nonlinear PA model (C4 §7.2)
+        and their configured values, as ``ops.nonlinear_pa_extruders`` reads
+        them from Klipper's config."""
+        self._nonlinear = dict(extruders or {})
 
     def host_restarted(self):
         """Klipper restarted and set its pressure advance back from its
@@ -153,7 +156,8 @@ class ActiveSpool(object):
             _LOGGER.info("active spool: PA skipped, Spoolman error: %s", error)
             return
         params = ops.pa_params(spool)
-        if lane_extruder not in self._nonlinear:
+        config = self._nonlinear.get(lane_extruder)
+        if config is None:
             dropped = [(name, value) for name, value in params
                        if name != "ADVANCE"]
             if any(value != 0 for _, value in dropped):
@@ -165,20 +169,20 @@ class ActiveSpool(object):
                     lane_extruder)
             params = [(name, value) for name, value in params
                       if name == "ADVANCE"]
-        values = dict(params)
-        if values.get("OFFSET", 0) > 0 and values.get("VELOCITY", 1) <= 0:
-            # Kalico refuses the whole command for a nonzero OFFSET with a
-            # VELOCITY that is not positive; without it, Kalico keeps the
-            # velocity it has.
-            _LOGGER.warning(
-                "openams_spoolman: spool %s sets pa_offset %.4f with "
-                "pa_velocity %.4f; a nonzero offset needs a positive "
-                "velocity, so VELOCITY is not sent", spool_id,
-                values["OFFSET"], values["VELOCITY"])
-            params = [(name, value) for name, value in params
-                      if name != "VELOCITY"]
         if not params:
             return
+        if config is not None:
+            wanted = dict(params)
+            params = ops.nonlinear_pa_params(params, config)
+            sent = dict(params)
+            changed = [name for name in ("OFFSET", "VELOCITY")
+                       if name in wanted and wanted[name] != sent[name]]
+            if changed:
+                _LOGGER.warning(
+                    "openams_spoolman: spool %s sets a pa_offset without a "
+                    "positive pa_velocity; %s is applied instead", spool_id,
+                    " ".join("%s=%.4f" % (name, sent[name])
+                             for name in changed))
         await self._run_gcode(
             "SET_PRESSURE_ADVANCE EXTRUDER=%s %s" % (
                 lane_extruder,

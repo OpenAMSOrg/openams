@@ -738,14 +738,17 @@ class BayFilamentTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_klipper_restart_reads_which_extruders_are_nonlinear(self):
         h = await self._linked(A.FakeSpoolman())
         h.klippy_apis.query_result = {"configfile": {"settings": {
-            "extruder": {"pressure_advance_model": "recipr"},
+            "extruder": {"pressure_advance_model": "recipr",
+                         "linear_advance": 0.01, "nonlinear_offset": 0.05,
+                         "linearization_velocity": 2.0},
             "extruder1": {"pressure_advance": 0.04}}}}
         await h.component._handle_klippy_ready()
-        self.assertEqual(h.component.active._nonlinear, {"extruder"})
+        self.assertEqual(h.component.active._nonlinear, {
+            "extruder": {"ADVANCE": 0.01, "OFFSET": 0.05, "VELOCITY": 2.0}})
         # A config that cannot be read is linear everywhere.
         h.klippy_apis.query_result = None
         await h.component._handle_klippy_ready()
-        self.assertEqual(h.component.active._nonlinear, set())
+        self.assertEqual(h.component.active._nonlinear, {})
 
 
 class LaneDataTest(unittest.IsolatedAsyncioTestCase):
