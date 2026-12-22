@@ -282,6 +282,12 @@ class OpenAmsSpoolman(object):
             # every bay waits for its tag to be restored (C4 §3).
             self.linker.forget_filament()
             self.linker.host_restarted()
+        if self.active is not None:
+            # Klipper's pressure advance is back at its config value: the
+            # loaded lane gets its spool's PA again (C4 §7.2), with OFFSET
+            # and VELOCITY only where the config names a nonlinear model.
+            self.active.set_nonlinear_extruders(await self._query_nonlinear())
+            self.active.host_restarted()
         self._schedule_pass()
 
     def _log_no_oams(self, error):
@@ -394,6 +400,20 @@ class OpenAmsSpoolman(object):
         except Exception as error:
             self._lane_known = None   # unsure what is stored: read it again
             self._warn_lane_data(error)
+
+    async def _query_nonlinear(self):
+        """The extruders configured with a nonlinear PA model (C4 §7.2);
+        none when Klipper's config cannot be read."""
+        try:
+            result = await self.klippy_apis.query_objects(
+                {"configfile": ["settings"]})
+        except Exception:
+            return set()
+        configfile = result.get("configfile") if isinstance(result, dict) \
+            else None
+        settings = configfile.get("settings") \
+            if isinstance(configfile, dict) else None
+        return ops.nonlinear_pa_extruders(settings)
 
     async def _query_oams(self):
         try:
