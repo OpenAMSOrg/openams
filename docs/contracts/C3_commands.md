@@ -68,9 +68,12 @@ leaving the command unknown.
   snapshot ready, else same as above; `FPS=` required when more than one lane
   exists and more than one is `LOADED` (`"Multiple FPS have a spool loaded;
   specify FPS=<name>"`), otherwise the sole/ambiguous lane is inferred.
-- **Effect:** stops any lane not `LOADED` with an informational reply
-  (`"No spool is loaded on lane %s (follower stopped)"`; when a stopped load
-  left filament in a hub, it also names the spool and says to run
+- **Effect:** rewinds the bay that a failed or cancelled load left short of the
+  toolhead (C2 `stopped_short`; the lane stays unloaded, also when the rewind
+  fails; since 2026-12-23 on every unit, with or without a Reset first). Stops
+  any other lane not `LOADED` with an informational reply
+  (`"No spool is loaded on lane %s (follower stopped)"`; when a hub still sees
+  filament, it also names the spool and says to run
   `OAMSM_CLEAR_ERRORS`, then the unload again), else starts a
   firmware unload; lane `op -> UNLOADING`, on success `op -> UNLOADED`.
 - **Errors:** raises on unload failure (`result.message`, e.g. `"Spool
@@ -108,6 +111,11 @@ every lane's loaded group, or `"No group is currently loaded"`.
 `oam.clear_errors()` on every unit, dispatches `ClearErrors()` (full lane
 resync from hardware, `oams_state.py:386-400`), restarts the monitor.
 Idempotent; safe at any time.
+**A load that stopped short stays unloaded (2026-12-23).** The hub sensor reads
+the same for a loaded bay and for one whose load stopped between the hub and the
+toolhead. The lane remembers the second case (C2 `stopped_short`), stays
+`UNLOADED` with its follower off, and the reply says so. Before, it became
+`LOADED` and its forward follower started.
 **Read-only units are skipped, not obeyed (2026-09-29).** The command
 addresses every unit, and a read-only Klipper-MMU unit's `clear_errors()`
 raises, so one such unit used to refuse the whole command and block error
@@ -278,8 +286,9 @@ specify FPS=<name>"` when there are more). It resets as `OAMSM_CLEAR_ERRORS`
 (raising when a unit fault stays latched), then continues from the lane state:
 a load whose target group is loaded and was `fed` runs `_OAMS_RESUME_TOOLHEAD`
 (heat, forward follower, inlet check, reload, outlet check, `CLEAN_NOZZLE`);
-loaded but not fed runs `OAMSM_UNLOAD_FILAMENT` then `_TX` when the fault's
-step is `feed`, else `SAFE_UNLOAD_FILAMENT STRICT=1` then `_TX`; another group
+a bay left short of the toolhead (C2 `stopped_short`), or a target loaded but not
+fed when the fault's step is `feed`, runs `OAMSM_UNLOAD_FILAMENT` then `_TX`;
+loaded but not fed at another step runs `SAFE_UNLOAD_FILAMENT STRICT=1` then `_TX`; another group
 loaded, or nothing loaded, runs `_TX`; an unload runs the unload again, or
 clears the fault when the lane is already unloaded. It runs inside the same
 guard and raises on failure. More exactly, for a load: a fault whose run never

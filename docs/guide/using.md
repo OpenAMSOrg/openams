@@ -170,7 +170,8 @@ pausing, because a UI request has no print to protect. The lane then carries a
 it from where it stopped, `OPENAMS_UNLOAD` backs it out, and
 `OAMSM_CLEAR_ERRORS` (the `reset` command) clears the AMS's latched faults and
 re-reads the lanes without loading or unloading anything. A follower you
-switched off stays off.
+switched off stays off, and a lane whose load stopped short of the toolhead
+stays unloaded; the next toolchange or an unload rewinds that bay first.
 
 A client must read command names from the status, not hard-code them; see the
 [UI API](../UI_API.md).

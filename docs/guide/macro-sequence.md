@@ -120,7 +120,7 @@ Starting values for your toolhead: `python3 ~/openams/tools/toolhead_defaults.py
 |---|---|
 | the target group loaded, and the AMS had fed it | the toolhead part (`_OAMS_RESUME_TOOLHEAD`): heat, re-arm the follower, inlet check, reload, outlet check, `CLEAN_NOZZLE` |
 | the target group loaded, fed, and the reload had finished and passed the outlet check | only what follows the reload: `CLEAN_NOZZLE`, the after-feed hook, the move back. The reload is not pushed a second time |
-| the target loaded, but the toolchange stopped in its feed: the target bay is out past its hub, but never reached the gears | a rewind of that bay (`OAMSM_UNLOAD_FILAMENT`), then the toolchange |
+| the toolchange stopped in its feed: a bay is out past its hub, but never reached the gears (the lane counts as unloaded, also after Clear errors or a Klipper restart) | a rewind of that bay (`OAMSM_UNLOAD_FILAMENT`), then the toolchange |
 | the target loaded, but the toolchange stopped before its feed (it was cut there, say), or the lane changed during the pause | an unload through the cutter (`SAFE_UNLOAD_FILAMENT`), then the toolchange: where that filament ends is not known, and `_TX` alone would take it for loaded |
 | it failed before its plan started (while homing, say) | the toolchange again, from the start |
 | another group loaded, or another bay of the group than the one a targeted load asked for | the whole swap, from the cut |

@@ -177,6 +177,12 @@ class LaneState:
     # The user stopped the follower (OAMSM_FOLLOWER ENABLE=0), so a resync
     # does not start it again. Dropped whenever following is not False.
     stopped_by_user: bool = False
+    # The bay whose filament a load or calibration that failed or was
+    # cancelled left out: past its hub, never known to reach the toolhead.
+    # The hub sensor alone cannot tell that from a loaded bay, so a resync
+    # keeps such a lane unloaded and an unload rewinds the bay. Kept until
+    # that bay is rewound or its hub reads clear.
+    stopped_short: Optional[Tuple[int, int]] = None
     # Failed commands can target a unit after a completed op clears lane.unit.
     uncertain_follower_units: Tuple[Tuple[int, int], ...] = ()
     # runout sub-machine
@@ -395,6 +401,10 @@ class ClearErrors:
     # during a print otherwise left the feeding lane "unknown" until the
     # print paused (about 31 s), while the unit kept following.
     keep_following: frozenset = frozenset()
+    # Units (oams_idx, bay) that a load had left short of the toolhead, or was
+    # still feeding, when the previous Klipper session ended (the first resync
+    # after a start only).
+    stopped_short: frozenset = frozenset()
 
 @dataclass(frozen=True)
 class StagePlan:
@@ -623,7 +633,8 @@ def reduce(system, action, world, now):
             if action.keep_in_flight and _in_flight(old):
                 lanes[fps] = old
                 continue
-            lane = _resync_lane(world.lane(fps), now, old)
+            lane = _resync_lane(world.lane(fps), now, old,
+                                action.stopped_short)
             if old.uncertain_follower_units:
                 lane = replace(lane, following=None,
                                uncertain_follower_units=
@@ -689,7 +700,7 @@ def _in_flight(lane):
             or (lane.op == OP_LOADED and lane.runout == RUNOUT_LOADING))
 
 
-def _resync_lane(lw, now, old=None):
+def _resync_lane(lw, now, old=None, recorded=()):
     """Recompute a lane purely from the hardware snapshot (ClearErrors/startup).
 
     The generation keeps counting from the old lane's: the next op must not
@@ -697,11 +708,21 @@ def _resync_lane(lw, now, old=None):
     is dropped as a repeat and a stale completion could match it.
 
     A follower the user stopped is known to be off, so the same loaded bay
-    keeps reading stopped and nothing arms it again."""
+    keeps reading stopped and nothing arms it again.
+
+    A bay a load left short of the toolhead (`stopped_short`, or one of
+    `recorded` from the previous session) is not a loaded bay: the lane stays
+    unloaded, with its follower off, for as long as that hub sees filament."""
     gen = old.op_gen if old is not None else 0
+    short = old.stopped_short if old is not None else None
+    if short is None:
+        short = next((unit for unit in sorted(recorded)
+                      if lw.loaded.get(unit)), None)
+    elif not lw.loaded.get(short):
+        short = None
     for group, bays in lw.group_bays.items():
         for unit in bays:
-            if lw.loaded.get(unit):
+            if lw.loaded.get(unit) and unit != short:
                 # H14: the hub sensor proves a spool is loaded, but says
                 # nothing about the follower. Publishing following=False would
                 # assert a stopped follower that may still be running, so
@@ -718,8 +739,10 @@ def _resync_lane(lw, now, old=None):
                 return LaneState(op=OP_LOADED, group=group, unit=unit,
                                  following=False if stopped else None,
                                  stopped_by_user=stopped,
+                                 stopped_short=short,
                                  since=now, op_gen=gen)
-    return LaneState(op=OP_UNLOADED, since=now, op_gen=gen)
+    return LaneState(op=OP_UNLOADED, since=now, op_gen=gen,
+                     stopped_short=short)
 
 
 def _group_of(lw, unit):
@@ -735,11 +758,20 @@ def _hub_occupied(lw):
     return any(lw.loaded.values())
 
 
-def _fed_unit(lw):
-    """The one bay whose filament is out past its hub while the lane holds
-    nothing, on a unit that rewinds such a bay itself (a host-arrival unit:
+def _rewinding_short(lane):
+    """The unload in flight rewinds a bay a load left short of the toolhead.
+    Ending early never makes that bay a loaded one."""
+    return lane.stopped_short is not None and lane.stopped_short == lane.unit
+
+
+def _fed_unit(lw, lane):
+    """The bay a load or calibration of this session left short of the
+    toolhead (`stopped_short`, any unit), else the one bay whose filament is
+    out past its hub while the lane holds nothing, on a unit that rewinds such a bay itself (a host-arrival unit:
     its unload finds the bay a stopped load or calibration left out); None
     when there is no such bay, or more than one."""
+    if lane.stopped_short is not None and lw.loaded.get(lane.stopped_short):
+        return lane.stopped_short
     out = [unit for unit, on in lw.loaded.items() if on]
     if len(out) == 1 and out[0][0] in lw.host_arrival:
         return out[0]
@@ -853,9 +885,15 @@ def _load_guard(lane, lw, fps, unit=None):
                 "follower state unknown on unit(s) %s; stop and verify them"
                 " before loading" % (lane.uncertain_follower_units,)))]
     if _hub_occupied(lw):
-        return [Settle(fps, OpResult(False, None,
-                "filament still detected in a hub on this lane;"
-                " unload it first"))]
+        text = ("filament still detected in a hub on this lane;"
+                " unload it first")
+        if (lane.stopped_short is not None
+                and lw.loaded.get(lane.stopped_short)):
+            text += (" (a load of %s stopped short of the toolhead;"
+                     " OAMSM_UNLOAD_FILAMENT rewinds it)"
+                     % spool_name(_unit_label(lw, lane.stopped_short[0]),
+                                  lane.stopped_short[1]))
+        return [Settle(fps, OpResult(False, None, text))]
     if unit is not None and unit[0] in lw.motion_blocked:
         return [Settle(fps, OpResult(False, None, lw.motion_blocked[unit[0]]))]
     if unit is not None and unit[0] in lw.positioning:
@@ -982,6 +1020,10 @@ def _reduce_lane(lane, action, lw, now, fps, deadline):
             nl.following is not False or nl.op != OP_LOADED
             or nl.unit != lane.unit or nl.op_gen != lane.op_gen):
         nl = replace(nl, stopped_by_user=False)
+    if (nl.stopped_short is not None and isinstance(action, Tick)
+            and not _in_flight(nl) and not lw.loaded.get(nl.stopped_short)):
+        # Rewound or pulled out by hand, or it never got as far as the hub.
+        nl = replace(nl, stopped_short=None)
     return nl, effects
 
 
@@ -1080,7 +1122,7 @@ def _reduce_lane_inner(lane, action, lw, now, fps, deadline):
             reload_target=None, runout_from=None, message=None, stage="feed")
 
     if isinstance(action, Unload):
-        fed = _fed_unit(lw) if op == OP_UNLOADED else None
+        fed = _fed_unit(lw, lane) if op == OP_UNLOADED else None
         if fed is not None:
             # A load or calibration that stopped short left this bay's
             # filament out: rewind it (the lane stays unloaded).
@@ -1191,6 +1233,7 @@ def _reduce_lane_inner(lane, action, lw, now, fps, deadline):
             nl = replace(lane, op=OP_UNLOADED, group=None, unit=None,
                          following=False, op_deadline=None,
                          message="load failed", fault_unit=unit,
+                         stopped_short=unit,
                          fault_text=action.reason)
             return nl, [CancelDeadline(fps),
                         Settle(fps, OpResult(False, None, action.reason))]
@@ -1200,6 +1243,8 @@ def _reduce_lane_inner(lane, action, lw, now, fps, deadline):
             nl = replace(lane, op=OP_LOADED, following=False,
                          op_deadline=None, message="unload failed",
                          fault_unit=unit, fault_text=action.reason)
+            if _rewinding_short(lane):
+                nl = replace(nl, op=OP_UNLOADED, group=None, unit=None)
             return nl, [CancelDeadline(fps),
                         Settle(fps, OpResult(False, None, action.reason))]
         if (op == OP_CALIBRATING and unit is not None
@@ -1208,6 +1253,8 @@ def _reduce_lane_inner(lane, action, lw, now, fps, deadline):
             nl = replace(lane, op=lane.prior_op or OP_UNLOADED, prior_op=None,
                          op_deadline=None, message="calibration failed",
                          fault_unit=unit, fault_text=action.reason)
+            if nl.op == OP_UNLOADED:
+                nl = replace(nl, stopped_short=unit)
             return nl, [CancelDeadline(fps),
                         Settle(fps, OpResult(False, None, action.reason))]
         target = lane.reload_target
@@ -1344,12 +1391,13 @@ def _complete(lane, code, value, now, fps, timed_out=False, fault=None,
         if ok:
             nl = replace(lane, op=OP_LOADED, op_deadline=None,
                          following=True, direction=FOLLOWER_FORWARD,
-                         message="loaded")
+                         stopped_short=None, message="loaded")
             return nl, [CancelDeadline(fps),
                         Settle(fps, OpResult(True, code, "Spool loaded successfully"))]
         if code == OAMS_OP_CODE_CANCEL:
             nl = replace(lane, op=OP_UNLOADED, group=None, unit=None,
-                         following=False, op_deadline=None, message="cancelled")
+                         following=False, op_deadline=None,
+                         stopped_short=lane.unit, message="cancelled")
             effects = [CancelDeadline(fps)]
             if lane.following is not False and lane.unit is not None:
                 # A follower enabled mid-load would otherwise outlive the lane's
@@ -1382,6 +1430,7 @@ def _complete(lane, code, value, now, fps, timed_out=False, fault=None,
             msg = "Spool loading failed (%s)" % describe_code(code, fault)
         nl = replace(lane, op=OP_UNLOADED, group=None, unit=None,
                      following=False, op_deadline=None, message="load failed",
+                     stopped_short=lane.unit,
                      fault_unit=lane.unit, fault_text=msg)
         effects = [CancelDeadline(fps)]
         if timed_out and lane.unit is not None:
@@ -1397,7 +1446,8 @@ def _complete(lane, code, value, now, fps, timed_out=False, fault=None,
         lane = _stage_op_end(lane, now, ok)
         if ok:
             nl = replace(lane, op=OP_UNLOADED, group=None, unit=None,
-                         following=False, op_deadline=None, message="unloaded")
+                         following=False, op_deadline=None,
+                         stopped_short=None, message="unloaded")
             return nl, [CancelDeadline(fps),
                         Settle(fps, OpResult(True, code, "Spool unloaded successfully"))]
         if code == OAMS_OP_CODE_CANCEL:
@@ -1405,6 +1455,8 @@ def _complete(lane, code, value, now, fps, timed_out=False, fault=None,
             # still loaded, the follower stops, and nothing latches.
             nl = replace(lane, op=OP_LOADED, following=False, op_deadline=None,
                          message="cancelled")
+            if _rewinding_short(lane):
+                nl = replace(nl, op=OP_UNLOADED, group=None, unit=None)
             effects = [CancelDeadline(fps)]
             if lane.unit is not None:
                 effects.append(SetFollower(lane.unit, 0, FOLLOWER_REVERSE, fps))
@@ -1424,6 +1476,8 @@ def _complete(lane, code, value, now, fps, timed_out=False, fault=None,
         nl = replace(lane, op=OP_LOADED, following=False, op_deadline=None,
                      message="unload failed",
                      fault_unit=lane.unit, fault_text=msg)
+        if _rewinding_short(lane):
+            nl = replace(nl, op=OP_UNLOADED, group=None, unit=None)
         effects = [CancelDeadline(fps)]
         if timed_out and lane.unit is not None:
             effects.append(CancelUnload(lane.unit, lane.op_gen))
@@ -1445,6 +1499,8 @@ def _complete(lane, code, value, now, fps, timed_out=False, fault=None,
         else:
             msg = "Calibration failed (%s)" % describe_code(code, fault)
         fields = {} if ok else {"fault_unit": lane.unit, "fault_text": msg}
+        if not ok and target == OP_UNLOADED:
+            fields["stopped_short"] = lane.unit
         nl = replace(lane, op=target, prior_op=None, op_deadline=None,
                      message=("calibrated" if ok else "calibration failed"),
                      **fields)

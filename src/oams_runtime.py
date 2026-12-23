@@ -78,6 +78,9 @@ class Runtime:
         # fps -> (logical gen, wire byte) for the operation most recently
         # started on a driver whose wire carries one byte (see _driver_gen).
         self._narrowed = {}
+        # Called with the new system after a dispatch that changed it (the
+        # manager saves what must outlive the Klipper session).
+        self.on_change = None
 
     # -------------------------------------------------------------- dispatch
 
@@ -117,6 +120,12 @@ class Runtime:
                              "internal error (see klippy.log)"))
             return self.system
         self._log_transitions(prev, self.system, action)
+        on_change = getattr(self, "on_change", None)
+        if on_change is not None and self.system is not prev:
+            try:
+                on_change(self.system)
+            except Exception:
+                logging.exception("OAMS: saving the lane state failed")
         for e in effects:
             try:
                 self._apply(e)

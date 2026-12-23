@@ -1248,6 +1248,105 @@ class OAMSManager(oams_ext.ManagerHooks):
                 continue
             menu.add_menuitem(name, menu.menuitem_from("disabled"))
 
+    # A load that stopped short of the toolhead leaves the hub sensor reading
+    # exactly as a loaded bay does. Which of the two it is must outlive a
+    # Klipper restart, so it is kept in this file, beside the OpenAMS config.
+    LANE_STATE_FILE = "openams_lane_state.json"
+    LANE_STATE_VERSION = 1
+
+    def _lane_state_path(self):
+        """Where the lane state is kept, or None: only beside a config file
+        that exists (a test or a bare install writes nothing)."""
+        configs = [getattr(self, "openams_config_path", None)]
+        try:
+            configs.append(self.printer.get_start_args().get("config_file"))
+        except Exception:
+            pass
+        for config in configs:
+            if config and os.path.isfile(config):
+                return os.path.join(os.path.dirname(config),
+                                    self.LANE_STATE_FILE)
+        return None
+
+    def _short_bays(self, system):
+        """[unit name, bay] of every bay that is short of the toolhead now, or
+        would be if Klipper stopped now (a load in flight)."""
+        units = set()
+        for lane in system.lanes.values():
+            if lane.op == S.OP_LOADING:
+                units.add(lane.unit)
+            else:
+                units.add(lane.stopped_short)
+        units.discard(None)
+        return [[self.unit_name_by_idx[idx], bay]
+                for idx, bay in sorted(units) if idx in self.unit_name_by_idx]
+
+    def _restore_stopped_short(self):
+        """The units the previous Klipper session left short of the toolhead,
+        for the first resync after a start; from then on every change is
+        saved. Empty on a later resync, when the lanes know it themselves."""
+        if self.__dict__.get("_short_restored"):
+            return frozenset()
+        self._short_restored = True
+        self._short_saved = []
+        path = self._lane_state_path()
+        if path is None:
+            return frozenset()
+        self.runtime.on_change = self._save_stopped_short
+        try:
+            with open(path) as handle:
+                data = json.load(handle)
+            if data.get("version") != self.LANE_STATE_VERSION:
+                return frozenset()
+            saved = [[str(name), int(bay)]
+                     for name, bay in data["stopped_short"]]
+        except FileNotFoundError:
+            return frozenset()
+        except Exception:
+            logging.warning("OpenAMS: %s is not readable; ignored", path)
+            self._short_saved = None        # rewrite it at the next change
+            return frozenset()
+        self._short_saved = saved
+        by_name = {name: idx for idx, name in self.unit_name_by_idx.items()}
+        return frozenset((by_name[name], bay) for name, bay in saved
+                         if name in by_name)
+
+    def _save_stopped_short(self, system):
+        bays = self._short_bays(system)
+        if bays == self._short_saved:
+            return
+        path = self._lane_state_path()
+        if path is None:
+            return
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w") as handle:
+                json.dump({"version": self.LANE_STATE_VERSION,
+                           "stopped_short": bays}, handle)
+            os.replace(tmp, path)
+        except OSError:
+            logging.warning("OpenAMS: could not save %s", path)
+            # An old record must not outlive what it says: a bay that has
+            # loaded since would read unloaded after a restart.
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        self._short_saved = bays
+
+    def _short_bay(self, lane):
+        """The bay a load left short of the toolhead on a lane that holds
+        nothing, while its hub still sees the filament, or None. `lane` is a
+        LaneState or a lane's name."""
+        if isinstance(lane, str):
+            lane = self.runtime.get_state().lanes.get(lane)
+        short = getattr(lane, "stopped_short", None)
+        if short is None or lane.op != S.OP_UNLOADED:
+            return None
+        oam = self.oam_by_idx.get(short[0])
+        hub = list(getattr(oam, "hub_hes_value", None) or ())
+        return short if short[1] < len(hub) and hub[short[1]] else None
+
     def _finish_startup_resync_if_ready(self):
         if not self._startup_resync_pending:
             return True
@@ -1259,7 +1358,8 @@ class OAMSManager(oams_ext.ManagerHooks):
         if not all(getattr(oam, "hardware_snapshot_ready", True)
                    for oam in self.oams.values()):
             return False
-        self.runtime.dispatch(S.ClearErrors(keep_in_flight=True))
+        self.runtime.dispatch(S.ClearErrors(
+            keep_in_flight=True, stopped_short=self._restore_stopped_short()))
         self._startup_resync_pending = False
         self.ready = True
         logging.info("OAMS: initial hardware snapshot resync complete")
@@ -1831,6 +1931,11 @@ class OAMSManager(oams_ext.ManagerHooks):
         fault = self.__dict__.get("_toolchange_faults", {}).get(fps_name)
         if fault is not None:
             status["toolchange_fault"] = dict(fault)
+        # Additive, and present only while a load that stopped short of the
+        # toolhead has left this bay's filament past its hub.
+        short = self._short_bay(lane)
+        if short is not None:
+            status["stopped_short"] = list(short)
         return status
 
     def _lane_status_base(self, fps_name, lane):
@@ -3614,6 +3719,15 @@ class OAMSManager(oams_ext.ManagerHooks):
                     "OAMSM_CLEAR_ERRORS: the follower on lane %s stays off, as"
                     " you switched it off; OAMSM_FOLLOWER ENABLE=1 DIRECTION=1"
                     " FPS=%s or the next print turns it on" % (fps, fps))
+            short = self._short_bay(fps)
+            if short is not None:
+                gcmd.respond_info(
+                    "OAMSM_CLEAR_ERRORS: lane %s stays unloaded: a load of %s"
+                    " stopped short of the toolhead; the next load or toolchange"
+                    " from the panel, or OAMSM_UNLOAD_FILAMENT FPS=%s, rewinds"
+                    " it first" % (fps, S.spool_name(
+                        self.unit_name_by_idx.get(short[0], "OAMS %d"
+                                                  % short[0]), short[1]), fps))
         faults, notes = self._tc_faults(), self._tc_notes()
         for fps, fault in sorted(faults.items()):
             note = notes.get(fps) or {}
@@ -3910,8 +4024,13 @@ class OAMSManager(oams_ext.ManagerHooks):
             fps = self._resolve_fps(gcmd, prefer_op=S.OP_LOADED, required=True)
             intent = {"kind": "unload", "group": None, "slot": None,
                       "temp": temp}
-            self._require_position(gcmd, intent)
-            script = "SAFE_UNLOAD_FILAMENT STRICT=1 FPS=%s%s" % (fps, temp_arg)
+            if self._short_bay(fps) is not None:
+                # Nothing at the toolhead to cut, so no toolhead motion.
+                script = "OAMSM_UNLOAD_FILAMENT FPS=%s" % fps
+            else:
+                self._require_position(gcmd, intent)
+                script = ("SAFE_UNLOAD_FILAMENT STRICT=1 FPS=%s%s"
+                          % (fps, temp_arg))
             # An unload is never the print's own toolchange.
             self._run_toolchange(gcmd, fps, script, intent, owned=False,
                                  pause=False, resuming=False)
@@ -3957,6 +4076,9 @@ class OAMSManager(oams_ext.ManagerHooks):
             self._retry_toolchange(gcmd, fps, resuming=False, owned=owned,
                                    pause=own)
             return
+        if self._short_bay(fps) is not None:
+            # A load refuses to start while a hub is occupied.
+            script = "OAMSM_UNLOAD_FILAMENT FPS=%s\n%s" % (fps, script)
         self._run_toolchange(gcmd, fps, script, intent, owned=own, pause=own,
                              resuming=False)
 
@@ -4626,7 +4748,11 @@ class OAMSManager(oams_ext.ManagerHooks):
         lane = self.runtime.get_state().lanes[fps]
         temp_arg = ("" if fault["temp"] is None
                     else " TEMP=%s" % fault["temp"])
-        if fault["kind"] == "unload":
+        short = self._short_bay(fps) is not None
+        rewind = "OAMSM_UNLOAD_FILAMENT FPS=%s" % fps
+        if fault["kind"] == "unload" and short:
+            plan, script = "the rewind of the bay that stopped short", rewind
+        elif fault["kind"] == "unload":
             if lane.op != S.OP_LOADED:
                 del self._tc_faults()[fps]
                 self._tc_notes().pop(fps, None)
@@ -4650,7 +4776,12 @@ class OAMSManager(oams_ext.ManagerHooks):
             # filament in the toolhead, which only the whole swap removes.
             on_target = (lane.op == S.OP_LOADED and lane.group == group
                          and self._on_target_bay(lane, fault["slot"]))
-            if not note["started"]:
+            if short:
+                # A load stopped short: out past its hub, but never at the
+                # gears. Only then is a bare rewind safe.
+                plan, script = ("a rewind of that bay, then the toolchange",
+                                "%s\n%s" % (rewind, tx))
+            elif not note["started"]:
                 # It failed before its plan: nothing moved, so the whole
                 # toolchange is still to run, and _TX decides from the lane.
                 plan, script = ("the toolchange, which had not started", tx)
@@ -5556,7 +5687,7 @@ class OAMSManager(oams_ext.ManagerHooks):
             # out past its hub; a unit that rewinds such a bay takes the
             # unload (the reducer's Unload picks the bay).
             fed = S._fed_unit(self.build_world(self.reactor.monotonic())
-                              .lane(fps))
+                              .lane(fps), lane)
         if lane.op != S.OP_LOADED and fed is None:
             self._stop_followers([fps])
             message = "No spool is loaded on lane %s (follower stopped)" % fps

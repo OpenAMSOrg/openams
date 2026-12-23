@@ -339,3 +339,55 @@ def test_a_plain_pause_that_klippers_resume_refuses_leaves_the_timeout_alone(set
     with pytest.raises(printer.command_error):
         printer.gcode.run_script("RESUME")
     assert idle.idle_timeout == 600.0
+
+
+# --- a load that jammed past the hub (field report, 2026-12-23) -------------
+
+def jammed_load(setup, **kwargs):
+    """A panel load of T1 bay 2 that stopped past the hub."""
+    printer, manager, unit = setup(**kwargs)
+
+    def jam(bay, gen=None):
+        printer.trace.append("feed:%d" % bay)
+        unit.hub_hes_value[bay] = True
+        unit.on_action_complete(S.OAMS_OP_CODE_ERROR_UNSPECIFIED, None, gen)
+    unit.start_load_spool = jam
+    with pytest.raises(printer.command_error):
+        printer.gcode.run_script("OPENAMS_LOAD GROUP=T1 SLOT=2")
+    del unit.start_load_spool
+    printer.gcode.run_script("OAMSM_CLEAR_ERRORS")
+    lane = manager.runtime.get_state().lanes["fps"]
+    assert (lane.op, lane.following) == (S.OP_UNLOADED, False)
+    printer.trace.clear()
+    return printer, manager, unit
+
+
+@pytest.mark.parametrize("command", ["OAMSM_RETRY", "T1",
+                                     "OPENAMS_LOAD GROUP=T1 SLOT=2"])
+def test_after_a_jammed_load_the_bay_is_rewound_then_loaded(setup, command):
+    printer, manager, unit = jammed_load(setup)
+    printer.gcode.run_script(command)
+    trace = printer.trace
+    assert trace.index("unload") < trace.index("feed:2")
+    assert CUT_MOVE not in trace[:trace.index("unload")]
+    assert unit.current_spool == 2 and fault_of(manager) is None
+
+
+def test_after_a_jammed_load_another_group_loads(setup):
+    printer, manager, unit = jammed_load(setup)
+    printer.gcode.run_script("T0")
+    assert printer.trace.index("unload") < printer.trace.index("feed:0")
+    assert manager.runtime.get_state().lanes["fps"].group == "T0"
+
+
+def test_after_a_jammed_load_the_panels_unload_only_rewinds(setup):
+    printer, manager, unit = jammed_load(setup)
+    unit.unload_result = False
+    with pytest.raises(printer.command_error):
+        printer.gcode.run_script("OPENAMS_UNLOAD")
+    assert manager.runtime.get_state().lanes["fps"].op == S.OP_UNLOADED
+    unit.unload_result = True
+    printer.trace.clear()
+    printer.gcode.run_script("OAMSM_RETRY")
+    assert printer.trace == ["unload"]
+    assert not any(unit.hub_hes_value) and fault_of(manager) is None

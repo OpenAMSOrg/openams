@@ -477,6 +477,13 @@
           "type": "string",
           "description": "Additive and optional. Present only while `following` is null (follower state unknown after a restart or a failed follower command): the operator-readable reason motion_settled is false. Absent otherwise."
         },
+        "stopped_short": {
+          "type": "array",
+          "items": {"type": "integer", "minimum": 0},
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "Additive and optional. Present only while the lane is UNLOADED and a load or calibration that failed or was cancelled has left this bay's ([unit_idx, bay]) filament past its hub, short of the toolhead. An unload (OPENAMS_UNLOAD or OAMSM_UNLOAD_FILAMENT) rewinds it without a cut. Absent otherwise."
+        },
         "toolchange_fault": {
           "type": "object",
           "description": "Additive and optional. Present only while a toolchange or unload on the lane failed and is not finished: what failed, so a UI can offer Retry (the `retry` command), Unload and Reset. Absent otherwise. In a print the print is paused and RESUME retries it.",
