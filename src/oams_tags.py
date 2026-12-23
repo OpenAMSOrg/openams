@@ -119,6 +119,14 @@ DIRECT = (MOTION, SINGLE, ASSERTED)
 #: A MIFARE Classic tag whose Bambu decode failed this many times is taken
 #: for a tag that is not Bambu's (``unknown``), and not decoded again.
 DECODE_ATTEMPTS = 3
+# A tag seen only while its spool turns is never decoded, but it can be asked
+# whether it takes Bambu Lab's key. Refused this often while still in the
+# field, it is no Bambu tag; asked at most this often.
+KEY_REFUSALS = 2
+KEY_PROBES = 8
+#: A tag back in the field is read again when its last read is older than
+#: this (tags other than Bambu Lab's, which can be rewritten).
+REREAD_S = 10.0
 
 #: The tag cache keeps at most this many UIDs (the least recently seen go).
 CACHE_LIMIT = 256
@@ -127,15 +135,17 @@ CACHE_VERSION = 1
 
 
 def _tag_dict(uid_hex, fmt, read_at, spoolman_id=None, bambu=None,
-             openspool=None, summary=None):
-    """C2 §4.6's tag object, exactly: ``openspool`` and ``summary`` only when
-    they are not None."""
+             openspool=None, summary=None, decoded=None):
+    """C2 §4.6's tag object, exactly: ``openspool``, ``summary`` and
+    ``decoded`` only when they are not None."""
     tag = {"uid": uid_hex, "format": fmt, "read_at": read_at,
            "spoolman_id": spoolman_id, "bambu": bambu}
     if openspool is not None:
         tag["openspool"] = openspool
     if summary is not None:
         tag["summary"] = summary
+    if decoded is not None:
+        tag["decoded"] = decoded
     return tag
 
 
@@ -161,10 +171,16 @@ def tray_summary(record):
             "manufacturer": None}
 
 
-def tag_record(fmt, bambu=None, spoolman_id=None, openspool=None):
-    """The decoded content of one tag, as the tag cache keeps it."""
-    return {"format": fmt, "bambu": bambu, "spoolman_id": spoolman_id,
-            "openspool": openspool}
+def tag_record(fmt, bambu=None, spoolman_id=None, openspool=None,
+               decoded=None):
+    """The decoded content of one tag, as the tag cache keeps it. ``decoded``
+    (a format other than Bambu Lab's, C2 §4.6) only when it is not None, so a
+    record without one is what it always was."""
+    record = {"format": fmt, "bambu": bambu, "spoolman_id": spoolman_id,
+              "openspool": openspool}
+    if decoded is not None:
+        record["decoded"] = decoded
+    return record
 
 
 def _norm_uid(uid):
@@ -181,6 +197,9 @@ def _material_and_color(record):
     if isinstance(bambu, dict):
         return (bambu.get("type") or None,
                 bambu.get("color_argb"))
+    decoded = record.get("decoded")
+    if isinstance(decoded, dict):
+        return decoded.get("material") or None, decoded.get("color_argb")
     openspool = record.get("openspool")
     if isinstance(openspool, dict):
         color = None
@@ -192,6 +211,13 @@ def _material_and_color(record):
                 color = None
         return openspool.get("type") or None, color
     return None, None
+
+
+def _has_content(record):
+    """Whether ``record`` is the decoded content of a tag other than Bambu
+    Lab's: the filament's facts, or a Spoolman id."""
+    return bool(record) and (isinstance(record.get("decoded"), dict)
+                             or record.get("spoolman_id") is not None)
 
 
 class TagCache(object):
@@ -217,12 +243,16 @@ class TagCache(object):
         record = tag_record(record.get("format") or "unknown",
                             bambu=record.get("bambu"),
                             spoolman_id=record.get("spoolman_id"),
-                            openspool=record.get("openspool"))
+                            openspool=record.get("openspool"),
+                            decoded=record.get("decoded"))
         existing = self._records.get(uid)
         if (existing is not None and isinstance(existing.get("bambu"), dict)
                 and not isinstance(record.get("bambu"), dict)
                 and record.get("format") in ("bambu", "unknown")):
             return False      # a decoded Bambu tag stays decoded
+        if (_has_content(existing) and record["format"] == "bambu"
+                and not isinstance(record["bambu"], dict)):
+            return False      # nor does "to be decoded" undo another format
         changed = existing != record
         self._records[uid] = record
         self._records.move_to_end(uid)
@@ -461,7 +491,8 @@ class Attribution(object):
         tag = _tag_dict(bs.uid, record.get("format") or "unknown",
                         bs.read_at, spoolman_id=record.get("spoolman_id"),
                         bambu=record.get("bambu"),
-                        openspool=record.get("openspool"))
+                        openspool=record.get("openspool"),
+                        decoded=record.get("decoded"))
         uids = [bs.uid.upper()] + [uid.upper() for uid in
                                    self.cache.uids_of(bs.key)
                                    if uid != bs.uid]
@@ -727,14 +758,20 @@ class Attribution(object):
             for other in self.readers_of(bay):
                 self._eliminate(other, now)
 
-    def note_record(self, uid, now):
-        """``uid``'s record arrived (decoded): re-key what it changed."""
+    def note_record(self, uid, now, read_through=False):
+        """``uid``'s record arrived (decoded): re-key what it changed. The
+        content of a tag that is not Bambu Lab's (``read_through``) leaves
+        its key alone (``uid:``), so ``read_at`` alone tells a client that it
+        is there."""
         uid = _norm_uid(uid)
         key = self.key_of(uid)
+        content = read_through and _has_content(self.cache.record(uid))
         for bs in self.bays:
             if bs.holds() and bs.uid == uid and bs.key != key:
                 bs.key = key
                 bs.read_at = now      # the bay's spool key changed
+            elif content and bs.holds() and bs.uid == uid:
+                bs.read_at = now
             bs.candidates = [(self.key_of(u) if u == uid else k, u)
                              for k, u in bs.candidates]
             if (bs.state == CONFLICT and bs.reason == CHANGED_IN_PLACE
@@ -1260,6 +1297,13 @@ class TagReader(object):
         self._kept_timer = False
         self._decode_failures = {}
         self._given_up = set()         # UIDs published as ``unknown``
+        # UID -> [times it refused Bambu's key while in the field, probes]
+        self._key_probes = {}
+        #: UID -> when [mfrc522] last read it through, for tags that are not
+        #: Bambu Lab's (note_read_through). A phone can rewrite those, so
+        #: the cached content stands only until the next occasion to read
+        #: the tag again (retry_decodes); a restart is one.
+        self._read_through = {}
         self._turning_error_logged = False
 
     # ------------------------------------------------------------ publishing
@@ -1447,10 +1491,12 @@ class TagReader(object):
 
     def needs_record(self, uid):
         """Whether ``uid`` has no decoded Bambu record yet (a Bambu tag is
-        decoded once, then known from the cache), and is still worth a
-        decode."""
+        decoded once, then known from the cache), was not read through as
+        another tag since the last occasion, and is still worth a decode."""
         record = self.cache.record(uid)
         if record and isinstance(record.get("bambu"), dict):
+            return False
+        if _norm_uid(uid) in self._read_through:
             return False
         return self._decode_failures.get(_norm_uid(uid), 0) < DECODE_ATTEMPTS
 
@@ -1458,12 +1504,46 @@ class TagReader(object):
         """The record of a MIFARE Classic tag not decoded yet: a Bambu tag
         whose content is pending (``bambu`` null), so a spool link waits for
         the decode; ``unknown`` once its decode failed DECODE_ATTEMPTS
-        times, until retry_decodes."""
+        times, until retry_decodes. None for a tag whose content is known,
+        Bambu Lab's or another format's: that stands."""
         uid = _norm_uid(uid)
-        if self._decode_failures.get(uid, 0) >= DECODE_ATTEMPTS:
+        record = self.cache.record(uid)
+        if _has_content(record) or isinstance((record or {}).get("bambu"),
+                                              dict):
+            return None
+        if (self._decode_failures.get(uid, 0) >= DECODE_ATTEMPTS
+                or self.refuses_key(uid)):
             self._given_up.add(uid)
             return tag_record("unknown")
         return tag_record("bambu")
+
+    def refuses_key(self, uid):
+        """Whether the tag was found not to take Bambu Lab's key. It is still
+        decoded when it rests in the field, so a wrong verdict on a tag that
+        was passing does not last."""
+        return self._key_probes.get(_norm_uid(uid), (0, 0))[0] >= KEY_REFUSALS
+
+    def wants_key_probe(self, uid):
+        """Whether to ask the tag again if it takes Bambu Lab's key."""
+        refused, probes = self._key_probes.get(_norm_uid(uid), (0, 0))
+        return refused < KEY_REFUSALS and probes < KEY_PROBES
+
+    def note_key_probe(self, uid, refused):
+        """One probe: True refused, False taken, None no verdict (the tag
+        left the field meanwhile)."""
+        uid = _norm_uid(uid)
+        count, probes = self._key_probes.get(uid, (0, 0))
+        if refused is False:
+            self._key_probes[uid] = (0, KEY_PROBES)    # a Bambu tag: settled
+        else:
+            self._key_probes[uid] = (count + (1 if refused else 0),
+                                     probes + 1)
+
+    def note_read_through(self, uid, now=None):
+        """``uid`` was read to its end and is not a Bambu Lab tag: whatever
+        it held, reading it again now would say the same."""
+        self._read_through[_norm_uid(uid)] = self._now() if now is None \
+            else now
 
     def note_decode_failed(self, uid):
         uid = _norm_uid(uid)
@@ -1474,13 +1554,23 @@ class TagReader(object):
         on a bay's ready rise, an explicit read, a tag back in the field. A
         tag given up as ``unknown`` is a Bambu tag whose content is pending
         again, in the cache (and its file) too, so its bay waits for the
-        decode instead of being linked by its UID alone. The caller syncs."""
+        decode instead of being linked by its UID alone. A tag that refused
+        Bambu Lab's key stays ``unknown`` when it only comes back into the
+        field, as it does once per turn. The caller syncs."""
+        now = self._now() if now is None else now
         if uids is None:
             uids = set(self._decode_failures) | self._given_up
-        now = self._now() if now is None else now
+            self._read_through.clear()
+            self._key_probes.clear()
+        else:
+            # A tag that has just arrived was read before it counted as
+            # arrived (the debounce): that read is this one's.
+            for uid in [_norm_uid(u) for u in uids]:
+                if now - self._read_through.get(uid, now) > REREAD_S:
+                    del self._read_through[uid]
         for uid in [_norm_uid(u) for u in uids]:
             self._decode_failures.pop(uid, None)
-            if uid not in self._given_up:
+            if uid not in self._given_up or self.refuses_key(uid):
                 continue
             self._given_up.discard(uid)
             record = self.cache.record(uid)
@@ -1512,7 +1602,8 @@ class TagReader(object):
         self.update_turning(now)
         for uid, record in (records or {}).items():
             if self.cache.put(uid, record):
-                attr.note_record(uid, now)    # re-key first, then the sample
+                attr.note_record(uid, now,    # re-key first, then the sample
+                                 _norm_uid(uid) in self._read_through)
         before = attr.readers[reader].inset
         attr.note_field(reader, uids_or_error, now, trigger_bay=trigger_bay)
         # A tag back in the field may rest where it decodes this time.

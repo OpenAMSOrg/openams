@@ -169,7 +169,8 @@ pausing, because a UI request has no print to protect. The lane then carries a
 `toolchange_fault` in the status. `OAMSM_RETRY` (the `retry` command) continues
 it from where it stopped, `OPENAMS_UNLOAD` backs it out, and
 `OAMSM_CLEAR_ERRORS` (the `reset` command) clears the AMS's latched faults and
-re-reads the lanes without moving anything.
+re-reads the lanes without loading or unloading anything. A follower you
+switched off stays off.
 
 A client must read command names from the status, not hard-code them; see the
 [UI API](../UI_API.md).
@@ -320,6 +321,23 @@ none, to create one. It never changes a spool Spoolman already has.
   often the linked spools are re-read, one request to Spoolman each time. A
   value that does not parse is logged and the default is used. Restart Moonraker
   after changing either.
+
+### Which tags a unit can read
+
+- **An AMS with the OpenAMS mainboard:** OpenAMS reads the tags itself, through
+  the unit's MFRC522 readers. A tag it cannot decode still has a UID, and a
+  spool in Spoolman that lists the UID in `Card UIDs` is linked by it.
+- **A stock Bambu Lab AMS** (AMS 1, AMS 2 Pro, AMS HT) behind a Cortex Bridge:
+  the AMS runs Bambu Lab's firmware, which reads and decodes **only Bambu Lab
+  tags**. A spool with any other tag shows as having no readable tag, and
+  OpenAMS never learns that there was one. Set its filament by hand or through
+  Spoolman ([below](#units-that-store-a-bays-filament)).
+
+The reader chip on the OpenAMS mainboard speaks ISO 14443 type A, so
+OpenPrintTag and other ISO 15693 tags cannot be read on any unit.
+
+What OpenAMS makes of the other makers' tags, format by format, is in
+[Spool tags of other makers](other-tags.md).
 
 ### Units that read their own tags
 

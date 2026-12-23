@@ -151,8 +151,10 @@ class FakeSpoolman(SpoolmanAPI):
     def _vendor(self, method, rest, query, body):
         if method == "GET" and not rest:
             name = (query or {}).get("name")
+            # Spoolman's own search: part of the name, in any case.
             return [self._vendor_view(v) for v in self.vendors
-                    if name is None or v["name"] == name]
+                    if name is None
+                    or str(name).lower() in str(v["name"]).lower()]
         if method == "POST" and not rest:
             vendor = {"id": self._next_id("vendor"),
                       "name": (body or {}).get("name"), "extra": {}}

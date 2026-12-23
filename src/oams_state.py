@@ -174,6 +174,9 @@ class LaneState:
     # The follower rests in standby (FOLLOWER_STANDBY): a known stopped
     # state, with following False. Dropped whenever following is not False.
     standby: bool = False
+    # The user stopped the follower (OAMSM_FOLLOWER ENABLE=0), so a resync
+    # does not start it again. Dropped whenever following is not False.
+    stopped_by_user: bool = False
     # Failed commands can target a unit after a completed op clears lane.unit.
     uncertain_follower_units: Tuple[Tuple[int, int], ...] = ()
     # runout sub-machine
@@ -365,6 +368,8 @@ class Follow:
     fps: str = ""
     enable: int = 0
     direction: int = FOLLOWER_FORWARD
+    # A stop the user asked for: it lasts through a Reset.
+    by_user: bool = False
 
 @dataclass(frozen=True)
 class FollowerFailed:
@@ -689,7 +694,10 @@ def _resync_lane(lw, now, old=None):
 
     The generation keeps counting from the old lane's: the next op must not
     reuse a generation the unit already saw, or its arrival acknowledgement
-    is dropped as a repeat and a stale completion could match it."""
+    is dropped as a repeat and a stale completion could match it.
+
+    A follower the user stopped is known to be off, so the same loaded bay
+    keeps reading stopped and nothing arms it again."""
     gen = old.op_gen if old is not None else 0
     for group, bays in lw.group_bays.items():
         for unit in bays:
@@ -704,8 +712,13 @@ def _resync_lane(lw, now, old=None):
                 # alternative — issuing SetFollower(0) on a resync — would put
                 # a side effect on this shared, deliberately effect-free path
                 # (the fault-clear resync asserts it returns no effects).
+                stopped = (old is not None and old.stopped_by_user
+                           and old.following is False and old.unit == unit
+                           and not old.uncertain_follower_units)
                 return LaneState(op=OP_LOADED, group=group, unit=unit,
-                                 following=None, since=now, op_gen=gen)
+                                 following=False if stopped else None,
+                                 stopped_by_user=stopped,
+                                 since=now, op_gen=gen)
     return LaneState(op=OP_UNLOADED, since=now, op_gen=gen)
 
 
@@ -965,6 +978,10 @@ def _reduce_lane(lane, action, lw, now, fps, deadline):
         # Standby holds only while the follower is known to be off on the
         # same loaded bay; a load, unload or calibration ends it.
         nl = replace(nl, standby=False)
+    if nl.stopped_by_user and (
+            nl.following is not False or nl.op != OP_LOADED
+            or nl.unit != lane.unit or nl.op_gen != lane.op_gen):
+        nl = replace(nl, stopped_by_user=False)
     return nl, effects
 
 
@@ -1218,6 +1235,10 @@ def _reduce_lane_inner(lane, action, lw, now, fps, deadline):
         # Standby is a known stopped state: following False, the bay kept.
         nl = replace(lane, following=action.enable == 1,
                      standby=action.enable == FOLLOWER_STANDBY,
+                     # A stop of the host's own keeps the user's.
+                     stopped_by_user=(action.enable == 0
+                                      and (action.by_user
+                                           or lane.stopped_by_user)),
                      direction=action.direction)
         return nl, [SetFollower(lane.unit, action.enable, action.direction, fps)]
 

@@ -420,12 +420,13 @@ restore has not run yet.
 | Key | Type | Note |
 |---|---|---|
 | `uid` | lowercase hex string, or null | as the readers publish it: `src/mfrc522.py:476`, `src/oams.py:2159-2160`. **`null` exactly when `format` is `unit_summary`**: a unit that decodes its own tags reports no UID. Every consumer must accept a null `uid` |
-| `format` | enum `bambu`, `spoolman_link`, `openspool`, `unit_summary`, `unknown` | `unit_summary` is a tag decoded by the unit itself (`AMS_CAP_TRAY_INFO`, C1 §4.7.1); `bambu` decodes on AMS 1 (`src/bambu_lab_tag_processor.py`); `spoolman_link` / `openspool` are NDEF records a reader may find; `unknown` is a tag this host cannot decode |
-| `read_at` | number, reactor monotonic s | changes only when the bay's spool key changes or on an explicit re-read (`OAMS_RFID_SCAN`), never on a periodic poll, a confirmation or a read of the spool's other tag (below): `openams_spoolman` treats a new read as a re-read, which overrides a manual link (C4 §3) |
+| `format` | enum `bambu`, `spoolman_link`, `openspool`, `opentag3d`, `tigertag`, `spoolease`, `creality`, `anycubic`, `elegoo`, `qidi`, `snapmaker`, `unit_summary`, `unknown` | what the tag is. Only a tag whose memory the **host** reads can be anything but `bambu` or `unknown` (see *Which unit can show which format* below); `unit_summary` is a tag decoded by the unit itself (`AMS_CAP_TRAY_INFO`, C1 §4.7.1); `unknown` is a tag this host cannot decode. The list grows: a consumer treats a value it does not know as `unknown` |
+| `read_at` | number, reactor monotonic s | changes only when the bay's spool key changes, when `decoded` or `spoolman_id` arrives or changes, or on an explicit re-read (`OAMS_RFID_SCAN`), never on a periodic poll, a confirmation or a read of the spool's other tag (below): `openams_spoolman` treats a new read as a re-read, which overrides a manual link (C4 §3) |
 | `spoolman_id` | int or null | from a `web+spoolman:s-<id>` NDEF record |
-| `openspool` | object or null (optional key) | an OpenSpool NDEF record (`application/json`), its fields verbatim: `protocol`, `version`, `type`, `color_hex`, `brand`, `min_temp`, `max_temp` (strings, as the OpenSpool format writes them); null or absent for other formats |
+| `openspool` | object or null (optional key) | an OpenSpool NDEF record (`application/json`), its fields verbatim: `protocol`, `version`, `type`, `color_hex`, `brand`, `min_temp`, `max_temp` (strings, as the OpenSpool format writes them; some tags carry numbers); null or absent for other formats |
+| `decoded` | object (additive; the key is absent when there is none) | what a tag of any format but `bambu` says about its filament, in one shape for all of them, below. Absent for `bambu`, `spoolman_link`, `unit_summary` and `unknown`, for a tag not read yet, and from a host that does not decode these formats |
 | `summary` | object (present exactly for `format: "unit_summary"`, else the key is absent) | the unit's decoded summary (C1 §4.7.1), below |
-| `bambu` | object or null | `BambuLabTagProcessor.decode()` output with its keys verbatim: `manufacturer`, `type`, `detailed`, `color_argb`, `weight_g`, `diameter_mm`, `drying_temp_c`, `drying_time_h`, `bed_temp_c`, `hotend_max_c`, `hotend_min_c`, `nozzle_diameter`, `spool_width_mm`, `length_m`, `tray_uid`, `production` (`src/bambu_lab_tag_processor.py:68-87`). This is the dict an OpenAMS 1 mainboard already publishes as `mfrc522 <name>.readers[i].filament`. **`null` with `format: "bambu"`** is a MIFARE Classic tag attributed before it could be decoded (it was seen while passing the reader): a consumer waits for the decode, which follows as a new `spool_key` |
+| `bambu` | object or null | `BambuLabTagProcessor.decode()` output with its keys verbatim: `manufacturer`, `type`, `detailed`, `color_argb`, `weight_g`, `diameter_mm`, `drying_temp_c`, `drying_time_h`, `bed_temp_c`, `hotend_max_c`, `hotend_min_c`, `nozzle_diameter`, `spool_width_mm`, `length_m`, `tray_uid`, `production` (`src/bambu_lab_tag_processor.py:68-87`). This is the dict an OpenAMS 1 mainboard already publishes as `mfrc522 <name>.readers[i].filament`. **`null` with `format: "bambu"`** is a MIFARE Classic tag attributed before it could be decoded (it was seen while passing the reader): a consumer waits for the decode, which follows as a new `spool_key`. A tag that refuses Bambu Lab's key twice while it stays in the field, or whose decode failed three times, becomes `unknown` with the same `uid` and `read_at`: nothing is left to wait for |
 | `spool_key` | string or null (additive) | the spool identity, below: `bambu:<tray UUID>` or `uid:<UID>`. Absent for `unit_summary` |
 | `uids` | array of upper-case hex strings (additive) | every UID known for this spool key, **the UID read on this bay first**; absent for `unit_summary` |
 | `evidence` | enum `motion`, `elimination`, `single`, `insertion`, `asserted`, `unit` (additive) | how the bay got the tag (§4.6.1) |
@@ -448,7 +449,73 @@ behaviour). It is derived, not minted, so every host and every client compute
 the same value. Two UIDs with the same key are one spool. A blank or
 malformed tray UUID falls back to the UID and never matches by tray.
 
+Every other format is keyed by its UID, also where a spool carries two tags
+(OpenTag3D, TigerTag): two keys, so two tags to the host. None of these
+formats has a serial number that is certain to be one spool's and the same on
+both of its tags: OpenTag3D's `serial` may be a batch, and TigerTag's shared
+time stamp has a resolution of one second. A wrong match would book one
+spool's use on another, so the host does not guess; Spoolman holds both UIDs
+of such a spool (`card_uids`, C4 §4.2).
+
 A failed read does not replace `tag`; it surfaces as an `info` fault (§5.7).
+
+**`decoded` (additive).** One shape for `openspool`, `opentag3d`, `tigertag`,
+`spoolease`, `creality`, `anycubic`, `elegoo`, `qidi` and `snapmaker`. Every
+key is always there. **`null` means that the tag does not say**: the host adds
+no number from a vendor's product list, so a consumer that wants a default
+takes its own.
+
+| Key | Type | Note |
+|---|---|---|
+| `manufacturer` | string or null | the brand, e.g. `"Polar Filament"` |
+| `material` | string or null | the base material, e.g. `"PLA"`, `"PETG-CF"` |
+| `name` | string or null | the detailed name, e.g. `"PLA Silk"`; null when it would only repeat `material` |
+| `color_name` | string or null | e.g. `"Light Blue"` |
+| `color_argb` | int or null | `0xAARRGGBB`, like `bambu.color_argb`: the first of `colors_argb` |
+| `colors_argb` | array of int, at most 5 | every colour; empty when the tag has none |
+| `nozzle_temp_c` | int or null | the recommended temperature, where a format has one next to its range |
+| `nozzle_min_c`, `nozzle_max_c` | int or null | the nozzle range in °C |
+| `bed_temp_c`, `bed_min_c`, `bed_max_c` | int or null | the same for the bed |
+| `weight_g` | int or null | the filament of a full spool |
+| `diameter_mm` | number or null | |
+| `drying_temp_c`, `drying_time_h` | int or null | |
+| `length_m` | int or null | |
+| `sku`, `serial` | string or null | the maker's product code; the maker's serial or batch text |
+| `production` | string or null | `YYYY-MM-DD` |
+| `signature` | `"valid"`, `"invalid"`, `"unverified"` or null | null: the tag has no signature. `"valid"`: the maker's, for this very tag. `"invalid"`: it does not fit (a copy on another tag, or changed data). `"unverified"`: it has one that this host does not check (TigerTag+ with the check turned off, Snapmaker). For display only: the tag is used the same way whatever it says |
+
+Texts are one line of printable characters, at most 64. A tag is untrusted
+data: whatever cannot be decoded is `unknown`, never a fault.
+
+```json
+{"uid": "048f01aa2b6180", "format": "opentag3d", "read_at": 1523.4,
+ "spoolman_id": null, "bambu": null,
+ "decoded": {"manufacturer": "Polar Filament", "material": "PLA",
+             "name": "PLA Pure", "color_name": "Light Blue",
+             "color_argb": 4279545307, "colors_argb": [4279545307],
+             "nozzle_temp_c": 215, "nozzle_min_c": 205, "nozzle_max_c": 245,
+             "bed_temp_c": 60, "bed_min_c": 50, "bed_max_c": 65,
+             "weight_g": 1000, "diameter_mm": 1.75, "drying_temp_c": 65,
+             "drying_time_h": null, "length_m": null, "sku": "P023",
+             "serial": "50017-FYG5", "production": "2026-04-03",
+             "signature": null},
+ "spool_key": "uid:048F01AA2B6180", "uids": ["048F01AA2B6180"],
+ "evidence": "motion", "confirmed_at": 1523.4}
+```
+
+**Which unit can show which format.** It depends on who reads the tag:
+
+| Unit | Formats |
+|---|---|
+| Tags read by the host through `[mfrc522]` (an OpenAMS 1 mainboard) | `bambu` (with `[bambu_lab_tag_processor]`), and the others on a host that carries their decoders; on one that does not they are `unknown` |
+| Tags decoded by the unit (`AMS_CAP_TRAY_INFO`: a stock AMS behind a Cortex Bridge) | `unit_summary` only. The AMS itself reads and decodes Bambu Lab tags and nothing else, and the host never gets the tag's memory. **A spool with any other tag shows as one without a readable tag**; its filament is set by hand or through Spoolman |
+
+A host publishes no list of formats per unit. Whether tags of a unit are read
+by the host is what `capabilities.rfid_coverage` and `tag_state` say (§4.5.2).
+
+The MFRC522 speaks ISO/IEC 14443-3 type A only. OpenPrintTag and every other
+ISO 15693 (NFC-V) tag cannot be read on this hardware: such a tag gives no
+UID, so the bay shows no tag at all.
 
 **`unit_summary` (a unit with `AMS_CAP_TRAY_INFO`).** The tag of a bay whose
 unit decoded the spool's tag itself. `uid` is `null`, `spoolman_id` is `null`,
@@ -497,7 +564,8 @@ the bay's attribution, and only `ASSERT=1` (the user's "it is this slot")
 puts the tag in the field on the named bay (C3).
 
 **`read_at`** changes only when the bay's spool key changes (a new spool, or
-a decode that turned a `uid:` key into a `bambu:` key) or on an explicit
+a decode that turned a `uid:` key into a `bambu:` key), when the decoded
+content of a tag of another format arrives or changes, or on an explicit
 re-read; a confirmation, or a read of the spool's other tag (a sibling read:
 the same key, a different UID, which moves to the front of `uids`), leaves it.
 
@@ -601,7 +669,13 @@ main config, next to that file; together with each bay's attributed key): a
 UID decoded once is not read again, block 9 alone identifies the other tag
 of a known spool, and after a restart a bay whose `ready` is still true
 resumes as a candidate of what it held, confirmed without a new `read_at` by
-its first evidence. A Bambu tag whose decode failed 3 times is published as
+its first evidence. A tag of another format is decoded under the same rules
+(at rest, 10 s between attempts, 3 attempts); its key stays `uid:<UID>`, so
+the content is announced by a new `read_at`. Such a tag can be rewritten with
+a phone, so its remembered content stands until the next occasion to read it
+again: a bay's `ready` rises, an explicit read, the tag comes back into the
+field after 10 s or more, or a restart. The same content read again changes
+nothing. A Bambu tag whose decode failed 3 times is published as
 `unknown`, until a bay's `ready` rises, an explicit read, or the tag coming
 back into the field: then it is pending again (`format: "bambu"`, `bambu:
 null`, in the cache too) and decoded when it rests in the field.
@@ -613,6 +687,13 @@ measured on the hardware; on an OpenAMS 1 they are `[mfrc522]` options
 (`handling_window`, `orphan_window`, `static_samples`, `static_turn_time`,
 `static_turn_length`, `field_debounce`, `focus_poll_interval`,
 `no_tag_turn_time`, `bays_a`, `bays_b`).
+
+The host moves several FIFO bytes in one SPI transfer when the reader chip
+does so correctly in a test at every start, and one byte per transfer when it
+does not. Still to be confirmed on the hardware: that the test passes on the
+fitted chips (every version in `VALID_VERSIONS`), that a Type 2
+tag's 4-bit NAK arrives as one, and that both tags of a two-tag spool are not
+in one reader's field together.
 
 ### 4.7 `devices.<unit>.environment` and `.dryer` — NEW-v2
 
@@ -771,7 +852,7 @@ backstop when every unit runs protocol ≥ 3) times an op out (`:69-78`, `:607-6
 
 **Invariant (EXISTS, H13, 2026-09-28).** Every request either starts a generation or settles synchronously with a refusal. A latched firmware fault refuses with `firmware fault (%s) latched; OAMS_CLEAR_FAULT first`. Fixed in `src/oams_state.py`.
 
-**Follower resolution (EXISTS, bounded).** A `LOADED` lane with `following=null` (startup resync, `OAMSM_CLEAR_ERRORS`, fault-clear resync) is resolved by the manager on every tick, through the same path as `OAMSM_FOLLOWER ENABLE=1 DIRECTION=1`, when the manager is ready and the lane is `LOADED`, runout idle and settled except for the unknown follower (not printing, units connected, no stop/pause fault, no uncertain unit, no positioning). If the unit refuses the command, or it is not confirmed, the manager first establishes a known stopped state (`following=false`, which makes `motion_settled` true so a UI can load/unload) and retries the forward follower with a backoff (`FOLLOWER_RETRY_BACKOFF`, 5 s, 15 s, 45 s after the first immediate try) while the lane stays idle. After the last try the lane stays stopped (or unknown only if even the stop was unconfirmed) until `OAMSM_CLEAR_ERRORS` or a restart begins a new resolution. An explicit `OAMSM_FOLLOWER ENABLE=0` cancels a pending retry. When a print job starts or resumes (`print_stats.state` becomes `printing`), every idle `LOADED` lane without a forward follower is queued for the same bounded arming (it never stops anything), so a lane left stopped by a failed flow or a refused re-arm still feeds during the print.
+**Follower resolution (EXISTS, bounded).** A `LOADED` lane with `following=null` (startup resync, `OAMSM_CLEAR_ERRORS`, fault-clear resync) is resolved by the manager on every tick, through the same path as `OAMSM_FOLLOWER ENABLE=1 DIRECTION=1`, when the manager is ready and the lane is `LOADED`, runout idle and settled except for the unknown follower (not printing, units connected, no stop/pause fault, no uncertain unit, no positioning). If the unit refuses the command, or it is not confirmed, the manager first establishes a known stopped state (`following=false`, which makes `motion_settled` true so a UI can load/unload) and retries the forward follower with a backoff (`FOLLOWER_RETRY_BACKOFF`, 5 s, 15 s, 45 s after the first immediate try) while the lane stays idle. After the last try the lane stays stopped (or unknown only if even the stop was unconfirmed) until `OAMSM_CLEAR_ERRORS` or a restart begins a new resolution. An explicit `OAMSM_FOLLOWER ENABLE=0` cancels a pending retry, and a resync keeps such a lane at `following=false` instead of `null`, so nothing here starts it again (2026-12-23). When a print job starts or resumes (`print_stats.state` becomes `printing`), every idle `LOADED` lane without a forward follower is queued for the same bounded arming (it never stops anything), so a lane left stopped by a failed flow or a refused re-arm still feeds during the print.
 
 **Follower standby (NEW, `follower_standby: True` and units with `AMS_CAP_FOLLOWER_STANDBY` 2).** Standby is off unless `[oams_manager]` sets `follower_standby: True` (default `False`), and then used only on a unit that reports the reworked standby (`AMS_CAP_FOLLOWER_STANDBY` 2, Cortex Bridge firmware 43); a unit reporting `1` (firmware 41 and 42) is never sent it, keeps its follower armed, and is named once per start in a warning (`<unit>: follower standby needs Cortex Bridge firmware 43; the follower stays armed`). Such a unit rests its follower while Klipper's idle_timeout reads `Idle` and no print is printing or paused: the manager sends `oams_cmd_follower enable=2`, and the lane reads `following=false` with `follower` `standby`, still `LOADED` and settled. It does so as soon as the lane is settled when the printer goes Idle, after a load or unload flow that ends with the lane loaded while it is Idle, after a Klipper start, when the unit is reachable again or when the update hold ends while it is Idle, and instead of the follower resolution above (an unknown follower while the printer is Idle rests rather than arms). A refused standby is retried twice (30 s, 120 s) and then left until the printer is used again, a restart or a reconnect. When the printer leaves Idle (idle_timeout goes `Printing`: a print, a resume, a manual move or extrusion, a macro; also a Klipper start while it is not Idle), every idle `LOADED` lane of such a unit is armed forward through the bounded arming a print uses, in the reactor turn after idle_timeout's `idle_timeout:printing` event, before the first move starts, and the monitor tick does the same if it sees it first. A print start or resume arms them too, even when they read following. While the printer is not Idle or a print is printing or paused, each following lane gets its forward follower again every 10 min. A paused print keeps its followers armed, also once idle_timeout reads `Idle` during the pause (Klipper's idle timeout does not stop for a pause). `OAMSM_FOLLOWER` while Idle is left as sent. The update hold wins over all of it. A unit without the capability, or with `1`, keeps the behaviour above unchanged.
 
@@ -779,7 +860,7 @@ backstop when every unit runs protocol ≥ 3) times an op out (`:69-78`, `:607-6
 
 **Runout needs a print job (EXISTS).** `_runout_tick` starts a runout only when `print_stats.state == "printing"` (`LaneWorld.printing`), not when `idle_timeout` reads `Printing` (true for any G-code), and never while the lane's macro plan changed step within `STAGE_FLOW_FRESH_S` (180 s). While such a flow runs on a `LOADED` lane, the lane's own bay is published `loaded` even if the hub sensor flickers (the unit's tip pull-back); outside a flow the sensor is shown as read.
 
-**ClearErrors resync caveat (EXISTS, H14, 2026-09-28).** `_resync_lane` now sets `following=None` (honest unknown) rather than `False`, so `following` is `null` in the status JSON until the follower state is confirmed. `src/oams_state.py:545-561`.
+**ClearErrors resync caveat (EXISTS, H14, 2026-09-28).** `_resync_lane` now sets `following=None` (honest unknown) rather than `False` (except for a follower the user stopped, which is known to be off), so `following` is `null` in the status JSON until the follower state is confirmed. `src/oams_state.py:545-561`.
 
 ### 5.2 Runout sub-machine (today)
 
@@ -1383,7 +1464,7 @@ fault): the shipped screen is `oams_screen.cfg` (display group
 | `active` | unit name or null | the unit the screen shows now (below); null with no units |
 | `pin` | unit name or null | the unit `OAMSM_SCREEN UNIT=` pinned (C3), null when following |
 | `tool` | group name or null | the tool a running step plan works on in the shown unit's lane: the loaded group, else the group a load brings in (`OAMSM_STAGE PLAN= GROUP=`, C3), so the header can name it from the plan's first step (homing, heating); null with no plan running (2026-11-12) |
-| `bays.<unit>[i].m` | string or null, at most 16 characters | the bay's material: the pushed `filament.material` (§4.5.1), else its tag's (`summary.material`, `bambu.type`, `openspool.type`, §4.6), else null |
+| `bays.<unit>[i].m` | string or null, at most 16 characters | the bay's material: the pushed `filament.material` (§4.5.1), else its tag's (`summary.material`, `bambu.type`, `decoded.material`, `openspool.type`, §4.6), else null |
 | `bays.<unit>[i].r` | int 0-100 or null | the spool's remaining percent, from `OAMSM_SET_BAY_FILAMENT REMAINING=` (C3, C4 §7.4); null when unknown, when the component predates it, after a clear and after a restart until the component pushes again |
 
 **Which unit is `active`** (the owner's rules, 2026-11-11), first match:

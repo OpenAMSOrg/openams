@@ -163,17 +163,28 @@ you can attach to a request. Ask for help on
 
 This project was made by knight.rad_iant on Discord.
 
+The decoders of other makers' spool tags (`src/tag_formats.py`,
+`src/tag_format_data.py`) and their test dumps (`test/data/tag_formats.json`)
+are based on [OpenRFID](https://github.com/suchmememanyskill/OpenRFID) and are
+under the GNU GPLv3. TigerTag's names come from its public domain (CC0)
+database.
+
 ## License
 
-This repository ships three components under two licenses:
+This repository ships its parts under two licenses:
 
 | What | License | Where |
 |---|---|---|
-| Everything outside `klipper_mmu/` and `klipper_patches/`: the Klipper host plugin (`src/`), the Moonraker components (`moonraker/`), the Cortex Bridge relay and tools (`cortex_bridge/`), the tests and the documents under `docs/` | **MIT** | [`LICENSE`](LICENSE) |
+| Everything not named in the rows below: the Klipper host plugin (`src/`), the Moonraker components (`moonraker/`), the Cortex Bridge relay and tools (`cortex_bridge/`), the tests and the documents under `docs/` | **MIT** | [`LICENSE`](LICENSE) |
+| `src/tag_formats.py`, `src/tag_format_data.py` and `test/data/tag_formats.json` — the decoders of other makers' spool tags, based on OpenRFID | **GPL-3.0** | the note at the top of each file; the license text is in [`klipper_mmu/COPYING`](klipper_mmu/COPYING) |
 | `klipper_mmu/` — the Klipper MCU add-on package and everything under it | **GPL-3.0-or-later** | [`klipper_mmu/COPYING`](klipper_mmu/COPYING), [`klipper_mmu/NOTICE.md`](klipper_mmu/NOTICE.md) |
 | `klipper_patches/` — the optional patch series to Klipper and everything under it | **GPL-3.0** (patches to Klipper, which is GPL-3.0) | [`klipper_patches/COPYING`](klipper_patches/COPYING), [`klipper_patches/NOTICE.md`](klipper_patches/NOTICE.md) |
 
-The two are separate works that are distributed together. `klipper_mmu/` is
+The tag decoders are GPL because OpenRFID is. OpenAMS runs without them: delete
+`src/tag_formats.py` and it reads Bambu Lab tags only.
+
+`klipper_mmu/` and `klipper_patches/` are separate works that are distributed
+together with the plugin. `klipper_mmu/` is
 GPL-3.0-or-later because it is a Klipper MCU add-on and links against GPL
 Klipper code; that obligation does not extend to the MIT-licensed host plugin
 outside it. `klipper_patches/` is GPL for the same reason: its patches are

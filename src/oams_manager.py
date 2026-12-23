@@ -3561,15 +3561,17 @@ class OAMSManager(oams_ext.ManagerHooks):
             raise gcmd.error("OpenAMS hardware snapshot unavailable for %s"
                              % ", ".join(sorted(unavailable)))
 
-    def _stop_followers(self, fps_names):
+    def _stop_followers(self, fps_names, by_user=False):
         """Stop followers on the given lanes, both in the store (so
         LaneState.following stays truthful) and on every unit of the lane (to
-        cover followers enabled directly on idle units)."""
+        cover followers enabled directly on idle units). ``by_user``: the
+        user asked for it, so a Reset leaves them off."""
         for fps in fps_names:
             # An explicit stop ends any pending forward re-arm of that lane.
             self.__dict__.get("_follower_rearm", {}).pop(fps, None)
             try:
-                self.runtime.dispatch(S.Follow(fps, 0, S.FOLLOWER_REVERSE))
+                self.runtime.dispatch(S.Follow(fps, 0, S.FOLLOWER_REVERSE,
+                                               by_user=by_user))
             except Exception:
                 logging.exception("OpenAMS: failed to clear follower state on %s",
                                   fps)
@@ -3594,15 +3596,24 @@ class OAMSManager(oams_ext.ManagerHooks):
                         getattr(oam, "oams_idx", "?"), fps)
 
     cmd_CLEAR_ERRORS_help = ("Reset: clear the units' latched faults and the"
-                             " error state of the OAMS; moves nothing")
+                             " error state of the OAMS; a follower you"
+                             " switched off stays off")
 
     def cmd_CLEAR_ERRORS(self, gcmd):
         """Reset (docs/guide/macro-sequence.md): clear every unit's latched
         faults, then the error state of every unit that has any, and re-read
-        the lanes. It moves nothing and resumes nothing. A toolchange that
-        failed stays recorded, so RESUME or the panel's Retry still finishes
+        the lanes. It loads and unloads nothing and resumes nothing. The
+        monitor arms the forward follower of a loaded lane again afterwards,
+        except one the user stopped (OAMSM_FOLLOWER ENABLE=0), which stays
+        off. A toolchange that failed stays recorded, so RESUME or the panel's Retry still finishes
         it; Unload backs it out."""
         still_latched = self._reset_errors(gcmd)
+        for fps, lane in sorted(self.runtime.get_state().lanes.items()):
+            if getattr(lane, "stopped_by_user", False):
+                gcmd.respond_info(
+                    "OAMSM_CLEAR_ERRORS: the follower on lane %s stays off, as"
+                    " you switched it off; OAMSM_FOLLOWER ENABLE=1 DIRECTION=1"
+                    " FPS=%s or the next print turns it on" % (fps, fps))
         faults, notes = self._tc_faults(), self._tc_notes()
         for fps, fault in sorted(faults.items()):
             note = notes.get(fps) or {}
@@ -4960,7 +4971,7 @@ class OAMSManager(oams_ext.ManagerHooks):
         fps = self._resolve_fps(gcmd, prefer_op=S.OP_LOADED,
                                 required=bool(enable))
         if fps is None:
-            self._stop_followers(self.fpss)
+            self._stop_followers(self.fpss, by_user=True)
             gcmd.respond_info("Followers stopped on all lanes")
             return
         if enable:
@@ -4970,7 +4981,7 @@ class OAMSManager(oams_ext.ManagerHooks):
         lane = self.runtime.get_state().lanes[fps]
         if lane.unit is None:
             if not enable:
-                self._stop_followers([fps])
+                self._stop_followers([fps], by_user=True)
             gcmd.respond_info("No spool is currently loaded on lane %s" % fps)
             return
         if enable and direction == S.FOLLOWER_REVERSE:
@@ -4983,7 +4994,8 @@ class OAMSManager(oams_ext.ManagerHooks):
         # refused forward enable queues a fresh one below.
         self.__dict__.get("_follower_rearm", {}).pop(fps, None)
         # Through the store so LaneState.following/direction stay truthful.
-        self.runtime.dispatch(S.Follow(fps, enable, direction))
+        self.runtime.dispatch(S.Follow(fps, enable, direction,
+                                       by_user=not enable))
         refusal = self._follower_refusal(lane.unit)
         if enable and refusal:
             if direction == S.FOLLOWER_FORWARD:

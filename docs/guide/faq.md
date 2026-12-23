@@ -64,6 +64,12 @@ checkout, so an update brings the new macros. Your own changes go in your own
 file, through the hooks ([customizing the toolchange](configure.md#customizing-the-toolchange)).
 See [install](install.md#update).
 
+**Can it read tags that are not Bambu Lab's?**
+Not on a stock AMS behind a Cortex Bridge: its own firmware reads only Bambu Lab
+tags, and any other spool shows as having no readable tag. An AMS with the
+OpenAMS mainboard reads the tag itself. See
+[which tags a unit can read](using.md#which-tags-a-unit-can-read).
+
 **What is the tag key?**
 The Bambu Lab master key that derives each tag's MIFARE sector keys. OpenAMS
 ships a placeholder and never a real key, and without one Bambu tags do not

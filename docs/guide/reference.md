@@ -157,6 +157,9 @@ One driver owns both readers on one software-SPI bus; needs mainboard firmware
 | `static_turn_length:` | `630` | Millimetres of filament through the unit's encoder (one turn of a full spool) that make a turn real; a tag coming or going on the bay does too |
 | `no_tag_turn_time:` | `30` | Seconds of real turning with no tag seen before a spool counts as having no tag |
 
+The options for the tags of other makers are in
+[Spool tags of other makers](other-tags.md#settings).
+
 Both readers must share one MCU (`both OpenAMS RFID readers must use one MCU`),
 and two drivers cannot claim the same unit (`duplicate MFRC522 driver for
 OAMS=<n>`).
@@ -212,7 +215,7 @@ the unit's `oams_idx`, except in the four group and spool-link commands and
 | `OAMSM_UNLOAD_FILAMENT` | `FPS=<lane>` (optional) |
 | `OAMSM_VALIDATE_LOAD` | `GROUP=<name>`, `SLOT=<n>` |
 | `OAMSM_LOAD_FILAMENT_CANCEL` | `FPS=<lane>` (optional) |
-| `OAMSM_CLEAR_ERRORS` | none (Reset: clears latched unit faults, then re-reads the lanes; moves nothing) |
+| `OAMSM_CLEAR_ERRORS` | none (Reset: clears latched unit faults, then re-reads the lanes; loads and unloads nothing). A follower you switched off (`OAMSM_FOLLOWER ENABLE=0`) stays off; any other loaded lane gets its forward follower back afterwards |
 | `OAMSM_TOOLCHANGE` | `GROUP=<name>` with `SLOT=<id>` and `TEMP=<°C>` optional, or `UNLOAD=1` with `FPS=<lane>` optional: runs the toolchange or unload and catches any failure (pauses a print) |
 | `OAMSM_RETRY` | `FPS=<lane>` (optional): continues the failed toolchange or unload from where it stopped |
 | `OAMSM_ABANDON` | `FPS=<lane>` (optional): forgets a failed Load or Unload from the panel, leaving the filament where it stopped, then resets as `OAMSM_CLEAR_ERRORS`. Refused for a paused print's own toolchange |
@@ -247,8 +250,7 @@ the unit's `oams_idx`, except in the four group and spool-link commands and
 | `OAMS_DRYER_STOP` | none |
 | `OAMS_CLEAR_FAULT` | none: one unit's latched fault; when nothing runs on that unit, also its error state, and its lane is checked against the sensors (a loaded lane whose hub reads clear is unloaded; a lane is never marked loaded). `OAMSM_CLEAR_ERRORS` (Clear errors) clears every unit and re-reads the lanes |
 | `OAMS_RFID_SCAN` | `BAY=<bay>`: asks a unit that reads its own tags to read that bay ([using](using.md#units-that-read-their-own-tags)); on an OpenAMS 1, re-reads the bay's reader and says what the bay's tag is, and `ASSERT=1` confirms that the one tag in the field is that bay's ([configure](configure.md)) |
-| `OAMSM_RFID_READ` | `OAMS=<index> RFID_CARD=<0\|1>` |
-| `MFRC522_QUERY` | `READER=rfid_a\|rfid_b` (no `OAMS=`) |
+| `OAMSM_RFID_READ` | `OAMS=<index> RFID_CARD=<0\|1>` (`0`: bays 1 and 2, `1`: bays 3 and 4) |
 
 ### klipper-mmu operations, `OAMS=<index> SPOOL=<bay>`
 

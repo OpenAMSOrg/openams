@@ -267,7 +267,8 @@ OAMSM_CLEAR_ERRORS
 Cancel requests cancellation of an active hardware load. It does not promise
 that already queued physical toolhead moves have stopped. Reset clears the
 units' latched faults (`OAMS_CLEAR_FAULT` for each, then waiting out the unit's
-15 s recovery window before judging the result) and OpenAMS errors, and re-determines state. It moves nothing.
+15 s recovery window before judging the result) and OpenAMS errors, and re-determines state. It loads and unloads nothing.
+A follower you switched off (`OAMSM_FOLLOWER ENABLE=0`) stays off; any other loaded lane gets its forward follower back afterwards.
 A fault that stays latched makes it fail with the unit named.
 
 ### Retry a failed load or unload

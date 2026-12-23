@@ -30,9 +30,21 @@ except (ImportError, ValueError):
     import oams_tags
     import tag_identity
 
+# Tags other than Bambu Lab's (src/tag_formats.py). An OpenAMS without that
+# module reads Bambu Lab tags only, as before it existed.
+try:
+    from . import tag_formats
+except (ImportError, ValueError):
+    try:
+        import tag_formats
+    except ImportError:
+        tag_formats = None
+
 
 # A MIFARE Classic SAK: 1K (0x08, 0x88 on some clones) or 4K (0x18).
 _MIFARE_SAKS = (0x08, 0x88, 0x18)
+# The SAK of an ISO 14443-3 type A "Type 2" tag: NTAG21x, MIFARE Ultralight.
+_TYPE2_SAK = 0x00
 # A tag whose decode failed is not tried again for this long.
 _DECODE_RETRY_S = 10.0
 
@@ -62,6 +74,14 @@ class Mfrc522Error(Exception):
 
 class Mfrc522NoCard(Mfrc522Error):
     pass
+
+
+class Mfrc522Nak(Mfrc522Error):
+    """The tag answered a READ with a NAK (4 bits, in ``code``)."""
+
+    def __init__(self, code):
+        Mfrc522Error.__init__(self, "tag refused the read (NAK 0x%x)" % code)
+        self.code = code
 
 
 class Mfrc522:
@@ -111,6 +131,12 @@ class Mfrc522:
     PICC_MF_AUTH_KEY_B = 0x61
     PICC_MF_READ = 0x30
 
+    #: Most FIFO bytes moved in one SPI transfer. A Klipper message carries at
+    #: most 59 payload bytes (55 of data in spi_transfer), and the longest
+    #: answer here has 18; a small limit also bounds how long a software-SPI
+    #: transfer holds the MCU (2 ms for 25 bytes at 100 kHz).
+    FIFO_BURST = 24
+
     # FM17580 VersionReg is a production-version byte with no fixed reset
     # value. OpenAMS hardware has been observed with both A1 and EE.
     # A clone reader reports A2 (customer report, 2026-11-12).
@@ -120,6 +146,9 @@ class Mfrc522:
         self.reactor = reactor
         # The SAK of every tag the last read_uids() enumerated.
         self.saks = {}
+        # Whether this chip moves several FIFO bytes in one transfer: found
+        # out by initialize(), byte by byte until then.
+        self.burst = False
 
     # These two methods are the transport-neutral contract used by the
     # OpenAMS RFID stack.
@@ -137,6 +166,54 @@ class Mfrc522:
     def reg_write(self, reg, value):
         address = (int(reg) << 1) & 0x7E
         self.spi.spi_send([address, int(value) & 0xFF])
+
+    def _fifo_write(self, data):
+        """Put ``data`` in the FIFO. MFRC522 datasheet 8.1.2.2: one address
+        byte, then any number of data bytes for that register."""
+        if not self.burst:
+            for value in data:
+                self.reg_write(self.FIFO_DATA, value)
+            return
+        address = (self.FIFO_DATA << 1) & 0x7E
+        for start in range(0, len(data), self.FIFO_BURST):
+            self.spi.spi_send(
+                [address] + list(data[start:start + self.FIFO_BURST]))
+
+    def _fifo_read(self, count):
+        """``count`` FIFO bytes. Datasheet 8.1.2.1: the address is sent once
+        per byte wanted and each byte arrives one byte later."""
+        if not self.burst:
+            return [self.reg_read(self.FIFO_DATA) for _ in range(count)]
+        address = 0x80 | ((self.FIFO_DATA << 1) & 0x7E)
+        out = []
+        while len(out) < count:
+            size = min(self.FIFO_BURST, count - len(out))
+            response = self.spi.spi_transfer(
+                [address] * size + [0x00]).get("response", b"")
+            if len(response) != size + 1:
+                raise Mfrc522Error("short SPI response while reading the FIFO")
+            out.extend(bytearray(response)[1:])
+        return out
+
+    def _probe_burst(self):
+        """Whether FIFO bursts work on this chip: write a pattern in one
+        transfer, count it, read it back in one. The MFRC522 documents them;
+        for the clones in VALID_VERSIONS nothing does, so each start asks the
+        chip, and any difference means byte by byte, as always before."""
+        pattern = [(0x5A + 37 * i) & 0xFF for i in range(self.FIFO_BURST)]
+        self.burst = True
+        try:
+            self.reg_write(self.FIFO_LEVEL, 0x80)
+            self._fifo_write(pattern)
+            works = (self.reg_read(self.FIFO_LEVEL) & 0x7F == len(pattern)
+                     and self._fifo_read(len(pattern)) == pattern
+                     and self.reg_read(self.FIFO_LEVEL) & 0x7F == 0)
+        except Exception as exc:
+            logging.info("MFRC522 FIFO burst probe failed: %s", exc)
+            works = False
+        self.burst = works
+        self.reg_write(self.FIFO_LEVEL, 0x80)
+        return works
 
     def reader_power(self, on):
         # OpenAMS has no separate coil-enable line. TxControlReg owns the RF
@@ -173,6 +250,7 @@ class Mfrc522:
         version = self.reg_read(self.VERSION)
         if version not in self.VALID_VERSIONS:
             raise Mfrc522Error("unexpected VersionReg value 0x%02x" % version)
+        self._probe_burst()
         return version
 
     def antenna_on(self):
@@ -206,8 +284,7 @@ class Mfrc522:
         self.reg_write(self.COMMAND, self.CMD_IDLE)
         self.reg_write(self.COM_IRQ, 0x7F)
         self._set_bits(self.FIFO_LEVEL, 0x80)
-        for value in send_data:
-            self.reg_write(self.FIFO_DATA, value)
+        self._fifo_write(send_data)
         self.reg_write(self.BIT_FRAMING,
                        ((rx_align & 7) << 4) | (tx_last_bits & 7))
         self.reg_write(self.COMMAND, command)
@@ -233,7 +310,7 @@ class Mfrc522:
         count = self.reg_read(self.FIFO_LEVEL)
         if count > 64:
             raise Mfrc522Error("invalid FIFO length %d" % count)
-        response = [self.reg_read(self.FIFO_DATA) for _ in range(count)]
+        response = self._fifo_read(count)
         valid_bits = self.reg_read(self.CONTROL) & 0x07
         bit_length = (count - 1) * 8 + valid_bits if valid_bits else count * 8
 
@@ -443,6 +520,59 @@ class Mfrc522:
         finally:
             self.stop_crypto()
 
+    def _reselect(self, uid):
+        """Select ``uid`` again, whatever state it is in."""
+        try:
+            self.halt()
+        except Mfrc522Error:
+            pass
+        self.select_uid(uid)
+
+    def read_sector(self, blocks, key, uid):
+        """Several blocks of one MIFARE Classic sector under one
+        authentication with key A, as one byte string; None when the tag
+        refused the key. Raises when the read failed or the tag is gone.
+
+        A refused key and a tag that left look the same (no answer), so the
+        tag is selected once more to tell: that fails when it is gone."""
+        self._reselect(uid)
+        try:
+            self.authenticate(blocks[0], key, uid)
+        except Mfrc522Error:
+            self.stop_crypto()
+            self._reselect(uid)
+            return None
+        try:
+            out = b""
+            for block in blocks:
+                frame = [self.PICC_MF_READ, block]
+                frame += self._calculate_crc(frame)
+                data, bits = self._communicate(
+                    self.CMD_TRANSCEIVE, frame, check_crc=True)
+                if len(data) != 18 or bits != 144:
+                    raise Mfrc522Error("invalid MIFARE block response")
+                out += bytes(data[:16])
+            return out
+        finally:
+            self.stop_crypto()
+
+    def read_pages(self, page, uid):
+        """The four pages (16 bytes) from ``page`` of the selected Type 2
+        tag. A NAK raises Mfrc522Nak, with the tag selected again: it leaves
+        the selected state when it refuses a command."""
+        frame = [self.PICC_MF_READ, page]
+        frame += self._calculate_crc(frame)
+        data, bits = self._communicate(self.CMD_TRANSCEIVE, frame)
+        if bits == 4 and len(data) == 1:
+            self._reselect(uid)
+            raise Mfrc522Nak(data[0] & 0x0F)
+        if len(data) != 18 or bits != 144:
+            raise Mfrc522Error("partial answer to a page read (%d bits)"
+                               % bits)
+        if self._calculate_crc(data[:16]) != data[16:]:
+            raise Mfrc522Error("response CRC mismatch")
+        return bytes(data[:16])
+
 
 class OpenAmsRfidRegistry:
     def __init__(self, printer):
@@ -529,11 +659,6 @@ class OpenAmsMfrc522:
         self._decode_failed = {}
         self._firmware_debug_reported = False
 
-        gcode = self.printer.lookup_object("gcode")
-        gcode.register_mux_command(
-            "MFRC522_QUERY", "READER", self.name, self.cmd_QUERY,
-            desc="Read an OpenAMS MFRC522 reader")
-
     @staticmethod
     def _parse_key(value):
         value = re.sub(r"[^0-9a-fA-F]", "", value)
@@ -607,15 +732,14 @@ class OpenAmsMfrc522:
             self._log_firmware_debug()
 
     def _decode(self, uid):
-        """The decoded Bambu record of ``uid``, or None (not a Bambu tag,
-        no processor, already known, a failed read).
+        """The decoded record of ``uid`` (C2 §4.6), or None (nothing that can
+        decode it, already known, a failed read).
 
         A tag is decoded only while no bay this reader covers is turning
         (a read that loses the tag half way is useless, C2 §4.6.1), once
-        (the tag cache keeps it), and not again for 10 s after a failure.
-        Block 9 (the spool's tray UUID) is read first: a tag whose sibling
-        on the same spool was decoded before takes that record."""
-        if self.tag_processor is None:
+        (the tag cache keeps it), and not again for 10 s after a failure."""
+        options = self._tag_options()
+        if self.tag_processor is None and options is None:
             return None
         tag_reader = self.owner.tag_reader()
         uid_hex = uid.hex()
@@ -623,6 +747,7 @@ class OpenAmsMfrc522:
             if not tag_reader.needs_record(uid_hex):
                 return None
             if not tag_reader.reader_at_rest(self.rfid_card):
+                self._probe_key(tag_reader, uid)
                 return None
         failed = self._decode_failed.get(uid_hex)
         now = self.reactor.monotonic()
@@ -630,23 +755,19 @@ class OpenAmsMfrc522:
             return None
         try:
             sak = self.reader.select_uid(uid)
-            if sak not in _MIFARE_SAKS:
+            if sak in _MIFARE_SAKS:
+                record = self._decode_classic(uid, uid_hex, tag_reader,
+                                              options)
+            elif sak == _TYPE2_SAK and options is not None:
+                record = tag_formats.decode_type2(
+                    lambda page: self._type2_pages(page, uid), uid, options)
+            else:
                 return None
-            data = None
-            identity = getattr(self.tag_processor, "read_identity", None)
-            if identity is not None and tag_reader is not None:
-                key = tag_identity.spool_key(
-                    {"format": "bambu", "uid": uid_hex,
-                     "bambu": {"tray_uid": identity(self.reader, uid)}})
-                known = tag_reader.record_for_key(key)
-                if known is not None:
-                    data = known["bambu"]
-            if data is None:
-                data = self.tag_processor.read_tag(self.reader, uid)
         except Exception as exc:
             self._decode_failed[uid_hex] = now
             if tag_reader is not None:
                 tag_reader.note_decode_failed(uid_hex)
+                self._probe_key(tag_reader, uid)
             logging.info("MFRC522 %s: tag %s not decoded: %s",
                          self.name, uid_hex, exc)
             return None
@@ -656,8 +777,87 @@ class OpenAmsMfrc522:
             except Exception:
                 pass
         self._decode_failed.pop(uid_hex, None)
-        return {"format": "bambu", "bambu": data, "spoolman_id": None,
-                "openspool": None}
+        if record["format"] != "bambu" and tag_reader is not None:
+            tag_reader.note_read_through(uid_hex, now)
+        return record
+
+    def _tag_options(self):
+        """The options of the tag formats other than Bambu Lab's, or None
+        when they are off or this OpenAMS does not have them."""
+        if tag_formats is None:
+            return None
+        return getattr(self.owner, "tag_options", None)
+
+    def _type2_pages(self, page, uid):
+        """tag_formats' page reader: None past the tag's last page (NAK 0,
+        "invalid argument"); any other NAK is a read worth another try."""
+        try:
+            return self.reader.read_pages(page, uid)
+        except Mfrc522Nak as exc:
+            if exc.code == 0:
+                return None
+            raise
+
+    def _decode_classic(self, uid, uid_hex, tag_reader, options):
+        """A MIFARE Classic tag: Bambu Lab's when its processor is configured
+        and its keys open the tag, else one of the other formats. Raises when
+        nothing recognised it."""
+        failure = None
+        if self.tag_processor is not None:
+            try:
+                return {"format": "bambu", "spoolman_id": None,
+                        "openspool": None,
+                        "bambu": self._decode_bambu(uid, uid_hex, tag_reader)}
+            except Exception as exc:
+                if options is None:
+                    raise
+                failure = exc
+        record = tag_formats.decode_classic(
+            lambda blocks, key: self.reader.read_sector(blocks, key, uid),
+            uid, options)
+        if record["format"] == "unknown":
+            raise failure or Mfrc522Error("no known format or key")
+        return record
+
+    def _decode_bambu(self, uid, uid_hex, tag_reader):
+        """Block 9 (the spool's tray UUID) is read first: a tag whose sibling
+        on the same spool was decoded before takes that record."""
+        identity = getattr(self.tag_processor, "read_identity", None)
+        if identity is not None and tag_reader is not None:
+            key = tag_identity.spool_key(
+                {"format": "bambu", "uid": uid_hex,
+                 "bambu": {"tray_uid": identity(self.reader, uid)}})
+            known = tag_reader.record_for_key(key)
+            if known is not None:
+                return known["bambu"]
+        return self.tag_processor.read_tag(self.reader, uid)
+
+    def _probe_key(self, tag_reader, uid):
+        """Ask a tag that is not decoded whether it takes Bambu Lab's key at
+        all (C2 §4.6): a few SPI round trips, so it also works on a tag that
+        only passes the reader while its spool turns."""
+        probe = getattr(self.tag_processor, "refuses_key", None)
+        wanted = getattr(tag_reader, "wants_key_probe", None)
+        if (probe is None or wanted is None or not wanted(uid.hex())
+                or self.reader.saks.get(uid) not in _MIFARE_SAKS):
+            return
+        try:
+            refused = probe(self.reader, uid)
+        except Mfrc522Error:
+            refused = None      # it left the field
+        except Exception:
+            logging.exception("MFRC522 %s: key probe of tag %s failed",
+                              self.name, uid.hex())
+            refused = None
+        finally:
+            try:
+                self.reader.halt()
+            except Exception:
+                pass
+        tag_reader.note_key_probe(uid.hex(), refused)
+        if refused and not wanted(uid.hex()):
+            logging.info("MFRC522 %s: tag %s is not a Bambu Lab tag",
+                         self.name, uid.hex())
 
     def _sample(self, eventtime):
         """One sample of this reader: every UID in its field, handed on as
@@ -666,7 +866,7 @@ class OpenAmsMfrc522:
 
         One sample at a time for the pair: a sample yields at every SPI
         round trip, and the poll timer, ``OAMS_RFID_SCAN BAY=`` and
-        ``MFRC522_QUERY`` all sample; a second sample starting meanwhile
+        ``OAMSM_RFID_READ`` all sample; a second sample starting meanwhile
         would switch the antenna to the other reader under the first."""
         with self.owner._mutex:
             return self._sample_locked(eventtime)
@@ -682,10 +882,10 @@ class OpenAmsMfrc522:
                 record = self._decode(uid)
                 if (record is None and self.tag_processor is not None
                         and tag_reader is not None
-                        and self.reader.saks.get(uid) in _MIFARE_SAKS
-                        and tag_reader.needs_record(uid.hex())):
+                        and self.reader.saks.get(uid) in _MIFARE_SAKS):
                     # Not decoded yet (seen while passing): a Bambu tag
-                    # whose content is pending (C2 §4.6).
+                    # whose content is pending, or an unknown one once its
+                    # decode failed too often (C2 §4.6).
                     record = tag_reader.pending_record(uid.hex())
                 if record is not None:
                     records[uid.hex()] = record
@@ -755,17 +955,18 @@ class OpenAmsMfrc522:
                     json.dumps(self.tag_data, sort_keys=True, separators=(",", ":")))
         error = "NONE" if self.last_error is None else self.last_error
         uids = ",".join(u.hex().upper() for u in self.uids) or "NONE"
+        record = self.records.get(self.uid.hex()) if self.uid else None
+        other = ""
+        if record and record.get("format") != "bambu":
+            other = " FORMAT=%s DECODED=%s" % (record["format"], json.dumps(
+                record.get("decoded"), sort_keys=True, separators=(",", ":")))
         return (
             "OAMSM_RFID_READ OAMS=%d RFID_CARD=%d STATUS=%s "
             "LAST_READ_STATUS=%s UID=%s BLOCK=%s VERSION=%s FILAMENT=%s ERROR=%s"
             " UIDS=%s"
             % (self.oams_index, self.rfid_card, current_status,
                self.last_read_status, uid, block, version, filament, error,
-               uids))
-
-    def cmd_QUERY(self, gcmd):
-        self.read_now()
-        gcmd.respond_info(self.format_last_read())
+               uids) + other)
 
 
 class OpenAmsMfrc522Pair:
@@ -789,6 +990,9 @@ class OpenAmsMfrc522Pair:
         self.focus_poll_interval = config.getfloat(
             "focus_poll_interval", 0.1, minval=0.1)
         self.tag_processor = None
+        # What reading other tags than Bambu Lab's needs; None: not read.
+        self.tag_options = (None if tag_formats is None else
+                            tag_formats.options_from_config(config))
         self.active_reader = None
         # Serialises the two readers' SPI work (OpenAmsMfrc522._sample).
         self._mutex = self.reactor.mutex()

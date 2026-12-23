@@ -49,7 +49,6 @@
   "M600": "G-Code macro",
   "MANUAL_PROBE": "Start manual probe helper script",
   "MEASURE_AXES_NOISE": "Measures noise of all enabled accelerometer chips",
-  "MFRC522_QUERY": "Read an OpenAMS MFRC522 reader",
   "OAMSM_ASSIGN_BAY": "Assign an OAMS bay to a filament group at runtime",
   "OAMSM_CLEAR_BAY_SPOOL": "Clear the spool link of an OAMS bay",
   "OAMSM_CLEAR_ERRORS": "Clear the error state of the OAMS",

@@ -73,7 +73,7 @@ a bay the host no longer reports.
 |---|---|---|---|---|
 | any | component start or manager `ready` | the host holds a link for the bay | `linked` (host's source) | nothing; the host's persisted link is authoritative |
 | `unlinked` | tag read, `format: spoolman_link` | the id resolves in Spoolman, or Spoolman is offline | `linked` (tag) | `OAMSM_SET_BAY_SPOOL … SPOOL=<id> SOURCE=tag`; mirror `location` (§5.6) |
-| `unlinked` | tag read, `format: bambu`, or another tag with a UID | — | `resolving` | look up (§4.2) |
+| `unlinked` | tag read, `format: bambu`, or another tag with a UID (one with a `decoded` object, C2 §4.6, resolves and creates like a decoded Bambu tag) | — | `resolving` | look up (§4.2) |
 | `resolving` | a spool lists the tag's UID, has its tray UUID, or lists a sibling UID (§4.2 steps 1-3) | — | `linked` (tag) | `OAMSM_SET_BAY_SPOOL`; mirror `location`; add the UID if new, backfill the tray UUID (§4.2 step 4). Never `pending_confirmation`: a known spool's weight is Spoolman's |
 | `resolving` | no match; an archived spool or a spool made from the other tag matches (§4.2 steps 5, 6) | — | `unlinked` with `suggestions` | nothing is created or linked; the user's manual link to the suggestion completes step 4 |
 | `resolving` | no match | `auto_create_spoolman_spools`, online | `pending_confirmation` | create vendor, filament, spool (§5.3-5.5); `OAMSM_SET_BAY_SPOOL … SOURCE=tag` |
@@ -90,7 +90,7 @@ a bay the host no longer reports.
 | `linked` (tag), `pending_confirmation` | `ready` true and the bay's tag disappears (a re-read found no tag) | `tag_state.state` is not `candidate` or `conflict`, and the bay is past its startup window (below) | `unlinked` | `OAMSM_CLEAR_BAY_SPOOL`; clear `location` |
 | any | `tag` absent while `tag_state.state` is `candidate` (restored after a host restart) or `conflict` | — | unchanged | nothing: a two-tag host publishes only an attributed tag; the spool is still in the bay. The tag coming back with the same key and `read_at` is no new read |
 | any | the startup window: after the component starts, or Klipper restarts while it runs, until the bay first shows a tag or `ready` false | — | unchanged | nothing: a bay with no tag yet is no removal, whatever its `tag_state` (none, `unknown`, `candidate`), since the host may still be restoring it. The bay waits for a key: the spool key read on it before Klipper restarted, or, with no read remembered (a power cycle), its one restored candidate (`tag_state.candidates[0].spool_key`, on whichever pass of the window it first shows, with a host link). That key confirmed is no new read, so a link the host kept, a manual one too, is not overridden; another key is a new read. With neither (a power cycle of a host that kept no tag cache), a bay the host already held manually linked on the first pass of the window keeps that link over the first tag it shows, which was there all along; a manual link made later in the window gets no such cover, and an explicit re-read (a new `read_at`) applies the tag as always. A unit-decoded summary has no spool key: a bay whose last read was one keeps it remembered across a Klipper restart, as before |
-| any | tag read with `format` `unknown`, or OpenSpool without an id | — | unchanged, unless a spool lists its UID (§4.2 step 8): then `linked` (tag) | nothing else; UIs offer Assign spool |
+| any | tag read with `format` `unknown`, or another format whose `decoded` names no material (or is absent) | — | unchanged, unless a spool lists its UID (§4.2 step 8): then `linked` (tag) | nothing else; UIs offer Assign spool |
 | any | `OAMSM_SET_BAY_SPOOL` names a spool already linked to another bay | — | `linked` on the new bay | **RESOLVED (C4 13): move.** The component clears the old bay's link (`OAMSM_CLEAR_BAY_SPOOL`) and reports the move in its response, rather than refusing |
 
 Two rules follow from the hardware:
@@ -263,7 +263,7 @@ A tag with a spool key (§4.3), that is every tag but a `unit_summary` and a
    restore it". A manual link to it (the user's answer) un-archives it and runs
    step 4.
 6. **Legacy check before creating.** Else, for a decoded tag, the spools with
-   the tag's filament (vendor = `tag_vendor`, material, name = `detailed`,
+   the tag's filament (vendor of §5.3, material, name = `detailed`,
    colour, as §5.4 finds a filament; text trimmed, any case), at least one
    `card_uids` entry, **no** valid `tray_uid`, not archived, not linked to
    another bay, and no `location` or this bay's. If there is one, nothing is
@@ -276,12 +276,29 @@ A tag with a spool key (§4.3), that is every tag but a `unit_summary` and a
    spool for this tag.
 8. **A bare UID** — a tag the host attributed before decoding it
    (`format: "bambu"`, `bambu` null or empty), or a tag the host cannot decode
-   (`unknown`, `openspool`) — runs steps 1 to 4 only. **Nothing is ever created
+   (`unknown`, or any format without a `decoded` object that names a
+   material) — runs steps 1 to 4 only. **Nothing is ever created
    from a bare UID**, and no archived or legacy spool is suggested for it. A
    Bambu bare UID that no spool lists leaves an unlinked bay `resolving` until
    the decode arrives (a new spool key, so a new read, §4.3), without asking
    Spoolman again meanwhile; on a linked bay the link stays. Any other bare UID
    leaves the bay as it was.
+
+**Tags other than Bambu Lab's** (C2 §4.6 `decoded`: a unit whose tags the
+host reads itself). They have no tray UUID, so step 2 never applies, and the
+two tags of one spool have two spool keys. Step 6 is what keeps the second
+tag from making a second spool: the spool made from the first tag is
+**offered**, and the user's link adds the second UID to it, after which step 1
+finds the spool from either side. The same offer appears for a second,
+identical spool; there the user picks another spool or creates one.
+A tag that is re-used on another spool still finds the old spool by its UID
+(step 1) until that UID is taken off it.
+
+Such a tag's content may arrive after its UID, under the same spool key, with
+a new `read_at` (C2 §4.6). That is a new read, except on a bay with a
+**manual** link whose tag was `unknown` until then: the tag is the one the bay
+held all along, so the user's link stands until an explicit re-read. A host
+updated to one that knows the format therefore replaces no manual link.
 
 Suggestions belong to the tag they were made for: a new tag on the bay, or the
 bay emptying, drops them. Spoolman offline, steps 1-3 run on the cache; a miss
@@ -458,6 +475,11 @@ and a name over 64 characters (the edit endpoint's limit, §9) is **logged and
 replaced by the default**: one typo never stops the component. It is read once,
 in the component's constructor.
 
+A tag of another format (C2 §4.6 `decoded`) is filed under the `manufacturer`
+it names, whatever `tag_vendor` says; a Spoolman vendor whose name differs in
+case only is that vendor ("eSun", "eSUN"). A tag that names none is
+"Generic".
+
 ### 5.4 Filament
 
 Find: `GET /v1/filament?vendor.name=<tag_vendor>&material=<type>` (the vendor of
@@ -481,6 +503,12 @@ PATCH /v1/filament/<id>
 - `settings_bed_temp` = `tag.bambu.bed_temp_c` when non-zero, else AFC_RFID's
   per-material fallback (`afc:AFC_RFID.py:938-962`).
 
+From a `decoded` object (C2 §4.6): `material`; the name is `name`, else
+`material`; the recommended `nozzle_temp_c` and `bed_temp_c`, else the mean of
+the range; `color_hex` is left out when the tag has no colour, `diameter`
+is 1.75 and the weight 1000 g when the tag does not say. Only the first colour
+is written.
+
 ### 5.5 Spool
 
 ```json
@@ -491,7 +519,8 @@ PATCH /v1/spool/<id>
  "extra": {"card_uids": "\"55EE66FF\"", "tray_uid": "\"00ff11ee22dd33cc44bb55aa66997788\""}}
 ```
 (the create-then-PATCH pattern of `afc:AFC_RFID.py:211-225`, `:326`). The bay's
-state becomes `pending_confirmation` (a Bambu tag stores no remaining amount).
+state becomes `pending_confirmation` (no tag's remaining amount is used: a
+Bambu tag stores none, and the other formats' `weight_g` is the full spool's).
 
 ### 5.6 Link and unlink mirror
 

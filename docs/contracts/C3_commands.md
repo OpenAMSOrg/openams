@@ -96,6 +96,8 @@ leaving the command unknown.
   lane %s"`. Otherwise dispatches `Follow` through the store so
   `LaneState.following/direction` stay truthful.
 - Idempotent (re-enabling the same direction is a harmless re-send).
+- An `ENABLE=0` lasts: `OAMSM_CLEAR_ERRORS` leaves that follower off. An
+  `ENABLE=1`, a load, a print start or `RESUME` ends it (2026-12-23).
 
 ### `OAMSM_CURRENT_LOADED_GROUP`
 `cmd_CURRENT_LOADED_GROUP`, `oams_manager.py:632-642`. Read-only; reports
@@ -626,11 +628,12 @@ an empty field. Errors: `"Usage: OAMSM_RFID_READ OAMS=<index>
 RFID_CARD=<0|1>"`, `"No RFID reader configured for OAMS=%d RFID_CARD=%d"`.
 Idempotent (read-only).
 
-### `MFRC522_QUERY READER=<name>`
-`OpenAmsMfrc522.cmd_QUERY`, `mfrc522.py:501-503` (mux on `READER`). Same
-effect as `OAMSM_RFID_READ` for a single named reader endpoint.
+### `MFRC522_QUERY` (removed 2026-12-23)
+Klipper ends a command name at its first digits, so it answered
+`Unknown command:"MFRC522"` and this command never ran. Use
+`OAMSM_RFID_READ`. A new command name must not contain a digit.
 
-Every sample, these two commands' included, goes to the unit's tag
+Every sample, `OAMSM_RFID_READ`'s included, goes to the unit's tag
 attribution (§2 `OAMS_RFID_SCAN`, C2 §4.6.1): `devices[*].bays[i].tag` and
 `tag_state` follow from it, never from a read alone.
 

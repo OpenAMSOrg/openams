@@ -78,11 +78,12 @@ def pick_active(units, pin, printing, loaded, faulted, busy, last, page):
 
 def tag_material(tag):
     """A material from a bay's tag record (C2 §4.6), or None: a unit's own
-    decoded summary, a decoded Bambu tag, an OpenSpool record."""
+    decoded summary, a decoded Bambu tag, another decoded format, an OpenSpool
+    record."""
     if not isinstance(tag, dict):
         return None
     for source, key in (("summary", "material"), ("bambu", "type"),
-                        ("openspool", "type")):
+                        ("decoded", "material"), ("openspool", "type")):
         value = (tag.get(source) or {}).get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()[:MATERIAL_MAX]

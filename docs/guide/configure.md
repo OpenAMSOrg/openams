@@ -273,6 +273,14 @@ tag's MIFARE sector keys. Anything else fails with
 `bambu_lab_tag_processor key must contain exactly 16 hexadecimal bytes`. The
 repository ships a placeholder, never a key; keep yours in your own config.
 
+A tag that is not Bambu Lab's can be read only by a unit whose tags
+OpenAMS reads itself, which is an AMS with the OpenAMS mainboard. The chip
+speaks ISO 14443 type A, so OpenPrintTag and other ISO 15693 tags cannot be
+read on any unit.
+
+[Spool tags of other makers](other-tags.md) lists the formats besides Bambu
+Lab's that these readers decode, and the options for them.
+
 ## `[oams_manager]`
 
 The manager owns topology validation, the runout monitor and the load callbacks.

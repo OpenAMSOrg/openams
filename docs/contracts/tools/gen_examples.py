@@ -153,6 +153,25 @@ def unit_summary_tag(code, material, argb, tmin, tmax):
                         "manufacturer": None}}
 
 
+def decoded_tag(fmt, uid, **facts):
+    """A tag of another maker (C2 §4.6 ``decoded``): every key is there, and
+    null is what the tag does not say."""
+    decoded = dict.fromkeys((
+        "manufacturer", "material", "name", "color_name", "color_argb",
+        "colors_argb", "nozzle_temp_c", "nozzle_min_c", "nozzle_max_c",
+        "bed_temp_c", "bed_min_c", "bed_max_c", "weight_g", "diameter_mm",
+        "drying_temp_c", "drying_time_h", "length_m", "sku", "serial",
+        "production", "signature"))
+    decoded["colors_argb"] = []
+    decoded.update(facts)
+    if decoded["colors_argb"]:
+        decoded["color_argb"] = decoded["colors_argb"][0]
+    return {"uid": uid, "format": fmt, "read_at": 1523.4,
+            "spoolman_id": None, "bambu": None, "decoded": decoded,
+            "spool_key": "uid:" + uid.upper(), "uids": [uid.upper()],
+            "evidence": "motion", "confirmed_at": 1530.1}
+
+
 def spoolman_link_tag(spool_id, uid):
     return {"uid": uid, "format": "spoolman_link", "read_at": 1523.4,
             "spoolman_id": spool_id, "bambu": None}
@@ -806,6 +825,26 @@ def scenarios():
                      "failed": None},
               motion_stage="load_to_buffer", pressure=0.18)
     out["remote_unit"] = (build_status([a, b], {"fps": ln}, groups), "oams1")
+
+    # other_tags: spools of other makers on a unit whose tags the host reads
+    # itself. Bay 0's tag says a lot, bay 1's little, bay 2's is one the host
+    # cannot decode ------------------------------------------------------
+    u = ams1_base()
+    u.spool = [(41, "tag"), None, None, None]
+    unknown = decoded_tag("unknown", "047b1f31c92a81")
+    del unknown["decoded"]
+    u.tag = [decoded_tag("opentag3d", "048f01aa2b6180",
+                         manufacturer="eSun", material="PLA", name="PLA Silk",
+                         color_name="Gold", colors_argb=[0xFFFFD700],
+                         nozzle_temp_c=215, nozzle_min_c=205, nozzle_max_c=245,
+                         bed_temp_c=60, weight_g=1000, diameter_mm=1.75,
+                         serial="50017-FYG5", production="2026-04-03"),
+             decoded_tag("qidi", "9c31f07b", manufacturer="QIDI",
+                         material="PETG", colors_argb=[0xFF1C1C1C]),
+             unknown, None]
+    u.tag_state = [tag_state("attributed"), tag_state("attributed"),
+                   tag_state("attributed", reader=1), tag_state("none", reader=1)]
+    out["other_tags"] = (build_status([u], {"fps": lane()}, groups1), "oams1")
 
     # boxturtle_8: the 8-lane BoxTurtle install, the widest single unit C2
     # has to carry. A klipper-mmu device is a topology `kind: oams` unit with

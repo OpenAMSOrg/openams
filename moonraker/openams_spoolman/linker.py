@@ -51,7 +51,8 @@ class _Bay(object):
                  "tag_key", "read_uid", "awaiting_decode", "link_sent_at",
                  "mirror_queued", "filament_sent", "suggestions",
                  "suggestion_key", "suggestion_kind", "suggested_tag",
-                 "seen", "startup", "limbo_key", "startup_manual")
+                 "seen", "read_format", "startup", "limbo_key",
+                 "startup_manual")
 
     def __init__(self):
         self.state = "unlinked"
@@ -77,6 +78,7 @@ class _Bay(object):
         self.startup_manual = None
         self.limbo_key = None
         self.read_uid = None       # the UID read on the bay, last status
+        self.read_format = None    # and that tag's format
         # A tag attributed by its UID but not decoded yet that no spool lists
         # waits for its decode; nothing is created from a bare UID (C4 §4.2
         # step 8).
@@ -516,6 +518,8 @@ class Linker(object):
         tag = bay.get("tag")
         previous = machine.last_tag
         previous_uid = machine.read_uid
+        previous_format = machine.read_format
+        machine.read_format = None if tag is None else tag.get("format")
         tag_state = bay.get("tag_state") or {}
         ready = bay.get("ready", True)
         # A two-tag host publishes only an attributed tag (C2). A bay whose
@@ -613,6 +617,15 @@ class Linker(object):
         fresh_adopt = host_spool is not None and \
             machine.state in ("unlinked", "resolving")
         new_read = tag is not None and machine.last_tag != previous
+        if new_read and previous is not None \
+                and machine.source == "manual" \
+                and previous[0] == machine.last_tag[0] \
+                and previous_format == "unknown" \
+                and machine.read_format != "unknown":
+            # The tag the bay held all along got its content (a host that
+            # learned its format, a decode that came late): not another tag,
+            # so the user's link stands (C4 §4.2).
+            new_read = False
         if new_read and not fresh_adopt and self._actionable(tag) \
                 and self._should_resolve(machine, tag):
             await self._resolve(key, unit, bay, tag, machine, auto_create)
@@ -623,6 +636,12 @@ class Linker(object):
             # The host read the spool's other tag on this bay: the same
             # spool, so no link changes; its UID joins the spool (C4 §4.3).
             await self._note_sibling(machine)
+
+        if machine.awaiting_decode and tag is not None \
+                and tag.get("format") != "bambu":
+            # The host found the tag is none it can decode (C2 §4.6): the
+            # same tag and the same read, but nothing is left to wait for.
+            machine.awaiting_decode = False
 
         if not new_read and not fresh_adopt and machine.state == "resolving" \
                 and tag is not None and self._actionable(tag) \
@@ -855,16 +874,17 @@ class Linker(object):
             archived = None   # a Spoolman that refuses the query: skip it
         if archived is not None:
             return "archived", [archived]
+        vendor_name = ops.tag_vendor_name(tag, self._tag_vendor)
         legacy = ops.legacy_spools(spools, tag, key,
-                                   self._linked_elsewhere(key),
-                                   self._tag_vendor)
+                                   self._linked_elsewhere(key), vendor_name)
         if legacy:
             return "legacy", legacy
         if not create:
             return "none", None
-        vendor = await ops.get_or_create_vendor(self._api, self._tag_vendor)
+        vendor = await ops.get_or_create_vendor(
+            self._api, vendor_name, any_case=tag.get("format") != "bambu")
         filament = await ops.find_or_create_filament(
-            self._api, vendor["id"], tag.get("bambu") or {})
+            self._api, vendor["id"], ops.tag_filament(tag))
         return "created", await ops.create_spool(self._api, filament["id"],
                                                  tag, key)
 

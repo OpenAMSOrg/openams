@@ -6,7 +6,7 @@ import logging
 import types
 import unittest
 
-from test_oams_manager import (FakeFps, manager_mod, FakeRuntime, S, build_manager,
+from test_oams_manager import (FakeFps, FakeGcmd, manager_mod, FakeRuntime, S, build_manager,
                                single_lane_objects, single_lane_sections)
 
 FOLLOWER_RETRY_BACKOFF = manager_mod.FOLLOWER_RETRY_BACKOFF
@@ -212,6 +212,62 @@ class RestartFollowerTests(unittest.TestCase):
         mgr.runtime._sys = S.SystemState(lanes={
             "fps1": S.replace(lane_of(mgr), following=None)})
         mgr._reestablish_followers_after_restart()
+        self.assertIs(lane_of(mgr).following, True)
+
+    def _reset(self, mgr):
+        world = S.World(lanes={"fps1": S.LaneWorld(
+            group_bays={"T0": ((1, 0),)}, loaded={(1, 0): True})})
+        mgr.runtime._sys, effects = S.reduce(
+            mgr.runtime._sys, S.ClearErrors(), world, 0.0)
+        self.assertEqual(effects, [])
+
+    def test_a_reset_leaves_a_follower_the_user_stopped_off(self):
+        # Tester report, 2026-12-23: OAMSM_FOLLOWER ENABLE=0, then Clear
+        # errors 10 s later, and the follower ran again.
+        for fps in (None, "fps1"):
+            mgr, unit = restarted_manager(following=True)
+            self._clock(mgr)
+            params = {"ENABLE": 0, "DIRECTION": 1}
+            if fps:
+                params["FPS"] = fps
+            mgr.cmd_FOLLOWER(FakeGcmd(params))
+            self.assertIs(lane_of(mgr).following, False)
+            unit.sent.clear()
+            self._reset(mgr)
+            mgr._reestablish_followers_after_restart()
+            self.assertIs(lane_of(mgr).following, False)
+            self.assertEqual(unit.sent, [])
+            # The host's own stops in between do not undo that.
+            mgr._stop_followers(["fps1"])
+            self._reset(mgr)
+            self.assertIs(lane_of(mgr).following, False)
+
+    def test_an_enable_ends_the_users_stop(self):
+        mgr, unit = restarted_manager(following=True)
+        self._clock(mgr)
+        mgr.cmd_FOLLOWER(FakeGcmd(
+            {"ENABLE": 0, "DIRECTION": 1, "FPS": "fps1"}))
+        mgr.runtime.dispatch(S.Follow("fps1", 1, S.FOLLOWER_FORWARD))
+        self.assertFalse(lane_of(mgr).stopped_by_user)
+        mgr._stop_followers(["fps1"])           # the host stopped it
+        self._reset(mgr)
+        self.assertIsNone(lane_of(mgr).following)
+        mgr._reestablish_followers_after_restart()
+        self.assertIs(lane_of(mgr).following, True)
+
+    def test_a_print_arms_a_follower_the_user_stopped(self):
+        mgr, unit = restarted_manager(following=False, stopped_by_user=True)
+        self._clock(mgr)
+        self._reset(mgr)
+        mgr.printer = types.SimpleNamespace(lookup_object=lambda n, d=None:
+            types.SimpleNamespace(get_status=lambda now: {
+                "state": "printing"}) if n == "print_stats" else d)
+        mgr._heat_waiting = set()
+        mgr._arm_followers_for_print(101.0)
+        mgr.idle_timeout = types.SimpleNamespace(
+            get_status=lambda now: {"state": "Printing"})
+        mgr._reestablish_followers_after_restart()
+        self.assertEqual(unit.sent, [(1, S.FOLLOWER_FORWARD)])
         self.assertIs(lane_of(mgr).following, True)
 
     def test_print_start_arms_a_stopped_lane(self):

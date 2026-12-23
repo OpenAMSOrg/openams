@@ -24,7 +24,8 @@ and exposes a versioned API so a touchscreen can show what is loaded where.
 
 - Filament switching from `T0`-`T19` macros, with cut, retract, purge and reload.
 - Runout detection and automatic reload from the same filament group.
-- RFID spool identification through MFRC522 readers.
+- RFID spool identification: through MFRC522 readers on an OpenAMS mainboard, or
+  from the AMS itself (Bambu Lab tags only) behind a Cortex Bridge.
 - One status surface for UIs: `oams_manager`, the `openams/status` webhook and
   the [UI API](../UI_API.md).
 - Optional spool-color and material data from Spoolman.
@@ -59,6 +60,7 @@ Nothing in a slicer profile or a macro has to know what is behind the unit.
 | [Install](install.md) | You are setting up a printer, or moving from `klipper_openams`. |
 | [Configure](configure.md) | OpenAMS is installed and you are editing `oams.cfg`. |
 | [Using OpenAMS](using.md) | It runs, and you want to load, unload, toolchange, edit groups or calibrate. |
+| [Spool tags of other makers](other-tags.md) | Your spools have tags that are not Bambu Lab's, and your AMS has an OpenAMS mainboard. |
 | [The printer's LCD menu](lcd-menu.md) | Your printer has a Klipper display, and you want to run OpenAMS from its knob. |
 | [How the macros run](macro-sequence.md) | You want to know what a toolchange does, step by step: every macro, what it moves, and which value sets it. |
 | [Configuration reference](reference.md) | You need an option, its default, or a command's arguments. |

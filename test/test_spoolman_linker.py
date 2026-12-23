@@ -1392,6 +1392,18 @@ class UidOnlyTagTest(unittest.TestCase):
         self.assertEqual(h.bay()["state"], "linked")
         self.assertEqual(h.bay()["spool_id"], known["id"])
 
+    def test_a_tag_found_not_decodable_ends_the_wait(self):
+        # A Snapmaker spool, 2026-12-23: first a Bambu tag still to be
+        # decoded, then ``unknown``, with the same UID and read_at.
+        h = Harness().start()
+        waiting = bare_tag("04a1b2c3")
+        h.send([bay(tag=waiting)])
+        self.assertEqual(h.bay()["state"], "resolving")
+        h.send([bay(tag=dict(waiting, format="unknown"))])
+        self.assertEqual(h.bay()["state"], "unlinked")
+        self.assertIsNone(h.bay()["error"])
+        self.assertEqual(h.spools(), [])
+
     def test_an_unknown_uid_waits_and_creates_nothing(self):
         h = Harness().start()
         h.send([bay(tag=bare_tag("04a1b2c3"))])

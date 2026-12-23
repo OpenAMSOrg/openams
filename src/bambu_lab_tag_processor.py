@@ -102,6 +102,16 @@ class BambuLabTagProcessor:
                 "invalid MIFARE block %d length" % self.IDENTITY_BLOCK)
         return bytes(payload).hex()
 
+    def refuses_key(self, reader, uid):
+        """Whether the tag in the field refuses this spool's key for block 9,
+        that is, is no Bambu Lab tag. Raises when it cannot be told: the tag
+        left the field, which looks the same as a refusal until it is
+        selected again (Mfrc522.read_sector)."""
+        keys = self.derive_sector_keys(uid)
+        return reader.read_sector(
+            (self.IDENTITY_BLOCK,), keys[self.IDENTITY_BLOCK // 4],
+            uid) is None
+
     def read_tag(self, reader, uid):
         keys = self.derive_sector_keys(uid)
         image = bytearray(1024)

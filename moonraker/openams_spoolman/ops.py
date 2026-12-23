@@ -365,15 +365,55 @@ def tag_tray(tag):
     return tray.strip().lower() if valid_tray(tray) else None
 
 
+def tag_filament(tag):
+    """The filament a tag describes, under the Bambu record's keys, or None:
+    a Bambu tag's own record, or the ``decoded`` object of every other format
+    (C2 §4.6), which has None for whatever its tag does not say. A tag that
+    names no material describes nothing a spool could be made from."""
+    if not isinstance(tag, dict):
+        return None
+    if tag.get("format") == "bambu":
+        bambu = tag.get("bambu")
+        return bambu if isinstance(bambu, dict) else None
+    decoded = tag.get("decoded")
+    if not isinstance(decoded, dict) or \
+            not str(decoded.get("material") or "").strip():
+        return None
+    nozzle, bed = decoded.get("nozzle_temp_c"), decoded.get("bed_temp_c")
+    return {
+        "manufacturer": decoded.get("manufacturer"),
+        "type": decoded["material"],
+        "detailed": decoded.get("name") or decoded["material"],
+        "color_argb": decoded.get("color_argb"),
+        "weight_g": decoded.get("weight_g") or DEFAULT_SPOOL_WEIGHT,
+        "diameter_mm": decoded.get("diameter_mm") or 1.75,
+        "drying_temp_c": decoded.get("drying_temp_c"),
+        "drying_time_h": decoded.get("drying_time_h"),
+        "bed_temp_c": bed or _mean_int(decoded.get("bed_min_c"),
+                                       decoded.get("bed_max_c")),
+        "hotend_min_c": nozzle or decoded.get("nozzle_min_c"),
+        "hotend_max_c": nozzle or decoded.get("nozzle_max_c"),
+        "production": decoded.get("production")}
+
+
+def tag_vendor_name(tag, bambu_vendor=BAMBU_VENDOR):
+    """The Spoolman vendor of a spool made from ``tag``: ``bambu_vendor``
+    (the ``tag_vendor`` option) for a Bambu tag, the manufacturer another
+    format names, "Generic" when it names none."""
+    if isinstance(tag, dict) and tag.get("format") == "bambu":
+        return bambu_vendor
+    name = str((tag_filament(tag) or {}).get("manufacturer") or "").strip()
+    return name or GENERIC_VENDOR
+
+
 def tag_decoded(tag):
-    """Whether a tag carries decoded Bambu content to create a spool from. A
-    tag seen while passing the reader is attributed by its UID before it is
-    decoded (``bambu`` null or empty): nothing is ever created from it."""
-    if not isinstance(tag, dict) or tag.get("format") != "bambu":
-        return False
-    bambu = tag.get("bambu")
-    return isinstance(bambu, dict) and \
-        any(value not in (None, "") for value in bambu.values())
+    """Whether a tag carries decoded content to create a spool from. A tag
+    seen while passing the reader is attributed by its UID before it is
+    decoded (``bambu`` null or empty, no ``decoded``): nothing is ever
+    created from it."""
+    filament = tag_filament(tag)
+    return filament is not None and \
+        any(value not in (None, "") for value in filament.values())
 
 
 def spool_uids(spool):
@@ -462,8 +502,17 @@ def _same_text(first, second):
         str(second or "").strip().lower()
 
 
+def _tag_color(bambu):
+    """The colour of a tag's filament as Spoolman's ``RRGGBB``, or None when
+    a tag of another format has none (a Bambu tag always has one)."""
+    argb = bambu.get("color_argb")
+    if argb is None and "color_argb" in bambu:
+        return None
+    return "%06X" % (int(argb or 0) & 0xFFFFFF)
+
+
 def filament_matches_tag(spool, bambu, vendor_name=BAMBU_VENDOR):
-    """Whether a spool's filament is the one a Bambu tag decodes to, as §5.4
+    """Whether a spool's filament is the one a tag decodes to, as §5.4
     finds it: vendor (the ``tag_vendor`` option), material, name
     (``detailed``) and colour. Text is compared trimmed and in any case."""
     filament = (spool or {}).get("filament") or {}
@@ -474,8 +523,8 @@ def filament_matches_tag(spool, bambu, vendor_name=BAMBU_VENDOR):
         return False
     if not _same_text(filament.get("name"), bambu.get("detailed")):
         return False
-    color_hex = "%06X" % (int(bambu.get("color_argb") or 0) & 0xFFFFFF)
-    return str(filament.get("color_hex") or "").strip().upper() == color_hex
+    return str(filament.get("color_hex") or "").strip().upper() == \
+        (_tag_color(bambu) or "")
 
 
 def legacy_spools(spools, tag, bay_key, excluded=(),
@@ -485,8 +534,8 @@ def legacy_spools(spools, tag, bay_key, excluded=(),
     one ``card_uids`` entry, no tray UUID, and no location or this bay's.
     Such a spool was made from its other tag by a tool that keeps no tray
     UUID (AFC, by hand): it is suggested, never linked or merged silently."""
-    bambu = (tag or {}).get("bambu")
-    if not isinstance(bambu, dict):
+    bambu = tag_filament(tag)
+    if bambu is None:
         return []
     found = []
     for spool in spools or []:
@@ -625,11 +674,16 @@ async def ensure_fields(api):
     return created
 
 
-async def get_or_create_vendor(api, name):
-    """The vendor named ``name``; created when Spoolman has none (C4 §5.3)."""
+async def get_or_create_vendor(api, name, any_case=False):
+    """The vendor named ``name``; created when Spoolman has none (C4 §5.3).
+    With ``any_case`` a name that differs in case only is the same vendor
+    (tags of one brand spell it "eSun" and "eSUN")."""
     found = await api.request("GET", "/v1/vendor", query={"name": name}) or []
     for vendor in found:
         if vendor.get("name") == name:
+            return vendor
+    for vendor in found if any_case else ():
+        if _same_text(vendor.get("name"), name):
             return vendor
     return await api.request("POST", "/v1/vendor", body={"name": name})
 
@@ -664,13 +718,17 @@ async def _create_filament(api, body, extra=None):
 
 
 async def find_or_create_filament(api, vendor_id, bambu):
-    """The filament matching a Bambu tag, created from it when absent (C4 §5.4)."""
+    """The filament matching a tag (``tag_filament``), created from it when
+    absent (C4 §5.4)."""
     name = bambu.get("detailed")
     material = bambu.get("type")
-    color_hex = "%06X" % (int(bambu.get("color_argb") or 0) & 0xFFFFFF)
+    color_hex = _tag_color(bambu)
     for filament in await _filament_candidates(api, vendor_id, material):
+        if (filament.get("vendor") or {}).get("id") not in (None, vendor_id):
+            continue          # Spoolman searches by a part of the name
         if filament.get("name") == name \
-                and str(filament.get("color_hex") or "").upper() == color_hex:
+                and str(filament.get("color_hex") or "").upper() == \
+                (color_hex or ""):
             return filament
     key = _material_key(material)
     extra = {"variant": encode_extra(name)}
@@ -678,7 +736,7 @@ async def find_or_create_filament(api, vendor_id, bambu):
         extra["drying_temp"] = encode_extra(int(bambu["drying_temp_c"]))
     if bambu.get("drying_time_h") is not None:
         extra["drying_time"] = encode_extra(int(bambu["drying_time_h"]))
-    return await _create_filament(api, {
+    body = {
         "name": name,
         "vendor_id": vendor_id,
         "material": material,
@@ -689,7 +747,10 @@ async def find_or_create_filament(api, vendor_id, bambu):
         "settings_extruder_temp": _mean_int(bambu.get("hotend_min_c"),
                                             bambu.get("hotend_max_c")),
         "settings_bed_temp": bambu.get("bed_temp_c")
-        or material_bed_temp(material)}, extra)
+        or material_bed_temp(material)}
+    if color_hex is None:
+        del body["color_hex"]
+    return await _create_filament(api, body, extra)
 
 
 def same_temp(value, wanted):
@@ -813,7 +874,7 @@ async def material_list(api, table=None):
 
 async def create_spool(api, filament_id, tag, location):
     """A new, full spool for a tag, located and carrying its UIDs (C4 §5.5)."""
-    bambu = tag.get("bambu") or {}
+    bambu = tag_filament(tag) or {}
     weight = bambu.get("weight_g")
     spool = await api.request("POST", "/v1/spool", body={
         "filament_id": filament_id,

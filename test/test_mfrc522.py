@@ -175,11 +175,8 @@ def test_one_driver_owns_and_serializes_both_readers():
         spi_options.append(kwargs["pin_option"])
         return spis[len(spi_options) - 1]
 
-    mux_readers = []
     gcode = types.SimpleNamespace(
-        register_command=lambda *args, **kwargs: None,
-        register_mux_command=lambda command, key, value, callback, **kwargs:
-            mux_readers.append(value))
+        register_command=lambda *args, **kwargs: None)
     reactor = types.SimpleNamespace(monotonic=lambda: 100.0,
                                     mutex=contextlib.nullcontext)
     reset_pins = {}
@@ -220,7 +217,6 @@ def test_one_driver_owns_and_serializes_both_readers():
 
     assert spi_options == ["cs_pin_a", "cs_pin_b"]
     assert [reader.rfid_card for reader in driver.readers] == [0, 1]
-    assert mux_readers == ["rfid_a", "rfid_b"]
     assert [reader.spi for reader in driver.readers] == spis
     assert reset_pins["oams_mcu1:PD2"].start_values == [(1, 1)]
     assert reset_pins["oams_mcu1:PB0"].start_values == [(1, 1)]
@@ -703,6 +699,121 @@ class FieldHandoffTests(unittest.TestCase):
         pair.sample_reader(0)
         self.assertEqual(notes[-1][2],
                          {"11223344": {"format": "bambu", "bambu": None}})
+
+    def test_a_mifare_tag_that_never_decodes_becomes_unknown(self):
+        # C2 §4.6: after DECODE_ATTEMPTS failures. The record was dropped
+        # exactly when the last attempt failed, so the tag stayed "bambu"
+        # with no content and its bay waited for a decode for good.
+        import oams_tags
+        pair, endpoint, notes = self._pair()
+        tag_reader = pair.tag_reader()
+        now = [100.0]
+        pair.reactor.monotonic = endpoint.reactor.monotonic = lambda: now[0]
+        real = oams_tags.TagReader(types.SimpleNamespace(
+            reactor=pair.reactor, oams_idx=1))
+        for name in ("needs_record", "note_decode_failed", "pending_record"):
+            setattr(tag_reader, name, getattr(real, name))
+
+        def refuse(reader, uid):
+            raise mfrc522.Mfrc522Error("no card detected")
+
+        endpoint.tag_processor = types.SimpleNamespace(read_tag=refuse)
+        endpoint.reader = SimChip([SimTag(bytes.fromhex("11223344"))])
+        formats = []
+        for _ in range(5):
+            pair.sample_reader(0)
+            formats.append(notes[-1][2]["11223344"]["format"])
+        self.assertEqual(formats, ["bambu", "bambu", "unknown", "unknown",
+                                   "unknown"])
+
+    def _moving(self, chip):
+        """A pair whose spool turns: never at rest, so never decoded."""
+        import bambu_lab_tag_processor
+        import oams_tags
+        pair, endpoint, notes = self._pair()
+        tag_reader = pair.tag_reader()
+        real = oams_tags.TagReader(types.SimpleNamespace(
+            reactor=pair.reactor, oams_idx=1))
+        for name in ("needs_record", "note_decode_failed", "pending_record",
+                     "wants_key_probe", "note_key_probe", "retry_decodes"):
+            setattr(tag_reader, name, getattr(real, name))
+        tag_reader.reader_at_rest = lambda reader: False
+        processor = bambu_lab_tag_processor.BambuLabTagProcessor.__new__(
+            bambu_lab_tag_processor.BambuLabTagProcessor)
+        processor.master_key = bytes(16)
+        endpoint.tag_processor = processor
+        endpoint.reader = chip
+        return pair, tag_reader, notes
+
+    def _formats(self, pair, notes, count):
+        formats = []
+        for _ in range(count):
+            pair.sample_reader(0)
+            formats.append(notes[-1][2]["11223344"]["format"])
+        return formats
+
+    def test_a_passing_tag_that_refuses_the_key_becomes_unknown(self):
+        # A Snapmaker spool, 2026-12-23: seen only while the spool turned, so
+        # never decoded, and shown as a Bambu tag for good.
+        class Refusing(SimChip):
+            def _communicate(self, command, send_data, *args, **kwargs):
+                if command == self.CMD_MF_AUTHENT:
+                    for tag in self.tags:
+                        tag.state = "IDLE"
+                    raise mfrc522.Mfrc522NoCard("no card detected")
+                return super()._communicate(command, send_data, *args,
+                                            **kwargs)
+
+        uid = bytes.fromhex("11223344")
+        pair, tag_reader, notes = self._moving(Refusing([SimTag(uid)]))
+        self.assertEqual(self._formats(pair, notes, 3),
+                         ["bambu", "unknown", "unknown"])
+        # Back in the field on the spool's next turn: no change.
+        tag_reader.retry_decodes({uid.hex()})
+        self.assertEqual(self._formats(pair, notes, 1), ["unknown"])
+        self.assertTrue(tag_reader.needs_record(uid.hex()))  # still decoded
+        # A new spool or an explicit read starts over.
+        tag_reader.retry_decodes()
+        self.assertEqual(self._formats(pair, notes, 2), ["bambu", "unknown"])
+
+    def test_a_passing_bambu_tag_stays_pending(self):
+        chip = SimChip([SimTag(bytes.fromhex("11223344"))])
+        pair, tag_reader, notes = self._moving(chip)
+        self.assertEqual(self._formats(pair, notes, 4), ["bambu"] * 4)
+        self.assertFalse(tag_reader.wants_key_probe("11223344"))
+
+    def test_a_tag_that_leaves_during_the_probe_is_no_refusal(self):
+        class Leaving(SimChip):
+            def _communicate(self, command, send_data, *args, **kwargs):
+                if command == self.CMD_MF_AUTHENT:
+                    self.away = list(self.tags)
+                    self.tags = []
+                return super()._communicate(command, send_data, *args,
+                                            **kwargs)
+
+        chip = Leaving([SimTag(bytes.fromhex("11223344"))])
+        pair, tag_reader, notes = self._moving(chip)
+        for _ in range(12):
+            self.assertEqual(self._formats(pair, notes, 1), ["bambu"])
+            if getattr(chip, "away", None):
+                chip.tags, chip.away = chip.away, []
+                chip.tags[0].state = "IDLE"
+        self.assertFalse(tag_reader.wants_key_probe("11223344"))   # bounded
+
+    def test_every_command_name_reaches_its_handler(self):
+        # Klipper ends a command name at its first digits
+        # (gcode.py, args_r), so MFRC522_QUERY never ran.
+        import re
+        args_r = re.compile("([A-Z_]+|[A-Z*])")
+        names = set()
+        for path in (ROOT / "src").glob("*.py"):
+            names |= set(re.findall(
+                r'register(?:_mux)?_command\(\s*"([A-Z0-9_]+)"',
+                path.read_text()))
+        self.assertIn("OAMSM_RFID_READ", names)
+        for name in sorted(names):
+            parts = args_r.split(name + " OAMS=1")
+            self.assertEqual("".join(parts[:3]).strip(), name)
 
 
 def load_tests(loader, tests, pattern):

@@ -1048,7 +1048,9 @@
               "allOf": [
                 {"if": {"properties": {"format": {"const": "unit_summary"}}},
                  "then": {"required": ["summary"], "properties": {"uid": {"type": "null"}, "bambu": {"type": "null"}}},
-                 "else": {"not": {"required": ["summary"]}, "properties": {"uid": {"type": "string"}}}}
+                 "else": {"not": {"required": ["summary"]}, "properties": {"uid": {"type": "string"}}}},
+                {"if": {"required": ["decoded"]},
+                 "then": {"properties": {"format": {"enum": ["openspool", "opentag3d", "tigertag", "spoolease", "creality", "anycubic", "elegoo", "qidi", "snapmaker"]}, "bambu": {"type": "null"}}}}
               ],
               "properties": {
                 "uid": {
@@ -1061,6 +1063,14 @@
                     "bambu",
                     "spoolman_link",
                     "openspool",
+                    "opentag3d",
+                    "tigertag",
+                    "spoolease",
+                    "creality",
+                    "anycubic",
+                    "elegoo",
+                    "qidi",
+                    "snapmaker",
                     "unit_summary",
                     "unknown"
                   ]
@@ -1081,7 +1091,7 @@
                 },
                 "read_at": {
                   "type": "number",
-                  "description": "Reactor monotonic seconds. Changes only when the bay's spool_key changes or on an explicit re-read (OAMS_RFID_SCAN BAY=); a sibling read (the spool's other tag) or a confirmation leaves it."
+                  "description": "Reactor monotonic seconds. Changes only when the bay's spool_key changes, when the content of a tag of another format than bambu (decoded, spoolman_id) arrives or changes, or on an explicit re-read (OAMS_RFID_SCAN BAY=); a sibling read (the spool's other tag) or a confirmation leaves it."
                 },
                 "spool_key": {
                   "type": ["string", "null"],
@@ -1109,6 +1119,193 @@
                 "openspool": {
                   "description": "OpenSpool NDEF record fields, verbatim; optional.",
                   "oneOf": [{"type": "null"}, {"type": "object"}]
+                },
+                "decoded": {
+                  "description": "Additive: what a tag of any format but bambu says about its filament (C2 §4.6). null in a field: the tag does not say.",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "manufacturer",
+                    "material",
+                    "name",
+                    "color_name",
+                    "color_argb",
+                    "colors_argb",
+                    "nozzle_temp_c",
+                    "nozzle_min_c",
+                    "nozzle_max_c",
+                    "bed_temp_c",
+                    "bed_min_c",
+                    "bed_max_c",
+                    "weight_g",
+                    "diameter_mm",
+                    "drying_temp_c",
+                    "drying_time_h",
+                    "length_m",
+                    "sku",
+                    "serial",
+                    "production",
+                    "signature"
+                  ],
+                  "properties": {
+                    "manufacturer": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "material": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "name": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "color_name": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "color_argb": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "maximum": 4294967295
+                    },
+                    "colors_argb": {
+                      "type": "array",
+                      "maxItems": 5,
+                      "items": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 4294967295
+                      }
+                    },
+                    "nozzle_temp_c": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "nozzle_min_c": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "nozzle_max_c": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "bed_temp_c": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "bed_min_c": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "bed_max_c": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "weight_g": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "diameter_mm": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "exclusiveMinimum": 0
+                    },
+                    "drying_temp_c": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "drying_time_h": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "length_m": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "sku": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "serial": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "production": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+                    },
+                    "signature": {
+                      "enum": [
+                        "valid",
+                        "invalid",
+                        "unverified",
+                        null
+                      ]
+                    }
+                  }
                 },
                 "spoolman_id": {
                   "type": [

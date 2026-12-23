@@ -283,6 +283,18 @@ class ScreenObjectTest(unittest.TestCase):
         self.assertEqual([b["m"] for b in bays], ["ABS", "PLA-CF", "PETG",
                                                   None])
 
+    def test_the_material_of_another_makers_tag(self):
+        unit = self.mgr.oams["ams1"]
+        unit.tags = {
+            0: {"format": "qidi", "bambu": None,
+                "decoded": {"manufacturer": "QIDI", "material": "PETG"}},
+            1: {"format": "openspool", "bambu": None,
+                "openspool": {"type": "pla"}, "decoded": {"material": "PLA"}},
+            2: {"format": "tigertag", "bambu": None,
+                "decoded": {"material": None}}}
+        bays = self.status()["bays"]["ams1"]
+        self.assertEqual([b["m"] for b in bays[:3]], ["PETG", "PLA", None])
+
     def test_it_hands_back_the_same_object_until_something_changes(self):
         first = self.status()
         self.assertIs(self.status(), first)
