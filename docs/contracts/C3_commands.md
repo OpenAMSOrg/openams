@@ -69,7 +69,9 @@ leaving the command unknown.
   exists and more than one is `LOADED` (`"Multiple FPS have a spool loaded;
   specify FPS=<name>"`), otherwise the sole/ambiguous lane is inferred.
 - **Effect:** stops any lane not `LOADED` with an informational reply
-  (`"No spool is loaded on lane %s (follower stopped)"`), else starts a
+  (`"No spool is loaded on lane %s (follower stopped)"`; when a stopped load
+  left filament in a hub, it also names the spool and says to run
+  `OAMSM_CLEAR_ERRORS`, then the unload again), else starts a
   firmware unload; lane `op -> UNLOADING`, on success `op -> UNLOADED`.
 - **Errors:** raises on unload failure (`result.message`, e.g. `"Spool
   unloading failed (%s)"` / `"timed out unloading spool"`).

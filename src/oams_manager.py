@@ -5463,6 +5463,12 @@ class OAMSManager(oams_ext.ManagerHooks):
         else:
             gcmd.respond_info("No load filament operation is in progress")
 
+    def _spools_in_hub(self, fps):
+        """The lane's spools whose hub sensor sees filament, by name."""
+        lw = self.build_world(self.reactor.monotonic()).lane(fps)
+        return [S.spool_name(S._unit_label(lw, unit[0]), unit[1])
+                for unit, on in sorted(lw.loaded.items()) if on]
+
     cmd_UNLOAD_FILAMENT_help = "Unload the spool loaded on a lane"
 
     def _send_unload_clear(self, fps):
@@ -5541,8 +5547,13 @@ class OAMSManager(oams_ext.ManagerHooks):
                               .lane(fps))
         if lane.op != S.OP_LOADED and fed is None:
             self._stop_followers([fps])
-            gcmd.respond_info("No spool is loaded on lane %s (follower stopped)"
-                              % fps)
+            message = "No spool is loaded on lane %s (follower stopped)" % fps
+            left = self._spools_in_hub(fps) if lane.op == S.OP_UNLOADED else []
+            if left:
+                message += (". A load that was stopped left filament in the hub"
+                            " (%s): run OAMSM_CLEAR_ERRORS, then"
+                            " OAMSM_UNLOAD_FILAMENT" % ", ".join(left))
+            gcmd.respond_info(message)
             return
         if fed is not None:
             self._wait_for_positioning(fps, gcmd)

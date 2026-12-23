@@ -861,6 +861,23 @@ class StartupHardwareResyncTests(unittest.TestCase):
                                    "FPS": "fps1"}))
         mgr.cmd_LOAD_FILAMENT_CANCEL(FakeGcmd({"FPS": "fps1"}))
 
+    def test_unload_after_a_stopped_load_says_how_to_go_on(self):
+        for hub, said in (([0, 1, 0, 0], True), ([0, 0, 0, 0], False)):
+            mgr = build_manager(single_lane_objects(), single_lane_sections(),
+                                lanes={"fps1": S.LaneState()})
+            mgr.reload_before = 0.0
+            mgr.oams["oams1"].hub_hes_value = hub
+            mgr.runtime.dispatch = lambda action: None
+            mgr.runtime.request = lambda *args: self.fail("motion requested")
+            gcmd = FakeGcmd({"FPS": "fps1"})
+            answers = []
+            gcmd.respond_info = answers.append
+            mgr.cmd_UNLOAD_FILAMENT(gcmd)
+            self.assertEqual(len(answers), 1)
+            self.assertIn("No spool is loaded on lane fps1", answers[0])
+            self.assertEqual("Spool 2" in answers[0], said)
+            self.assertEqual("run OAMSM_CLEAR_ERRORS" in answers[0], said)
+
     def test_ambiguous_unload_stops_unknown_and_reverse_followers(self):
         mgr = OAMSManager.__new__(OAMSManager)
         mgr.oams = {}
