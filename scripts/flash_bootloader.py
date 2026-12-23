@@ -270,8 +270,10 @@ class BootloaderFlasher:
         payload = struct.pack("<H", offset) + data
         await self._send_admin_command(ADMIN_CMD_BOOTLOADER_UPDATE_CHUNK, payload)
 
-        # Small delay for flow control (prevent socket buffer overflow)
-        await asyncio.sleep(0.001)  # 1ms delay
+        # Mainboard firmware 2.x reads one frame per pass of its main loop,
+        # which takes a little over 1 ms. With a pause of 1 ms it lost almost
+        # half of the chunks and the update stopped.
+        await asyncio.sleep(0.002)
 
     async def verify_bootloader(self, expected_crc: int) -> None:
         """Send VERIFY command with expected CRC32"""
