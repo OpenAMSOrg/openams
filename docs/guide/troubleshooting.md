@@ -293,6 +293,7 @@ are in [install](install.md#update).
 
 ## Where to go next
 
+- [report.agents.md](../../report.agents.md) — how an AI agent collects and writes a bug report.
 - [install.agents.md](../../install.agents.md) — the same checks as a scripted run.
 - [docs/contracts/](../contracts/) — the interface contracts behind these errors.
 - [Architecture](../../ARCHITECTURE.md) — how the pieces fit.

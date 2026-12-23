@@ -5,6 +5,7 @@ whose OpenAMS printer doesn't load, unload or change tools. It explains why
 things work or fail on a real machine, so that a fix goes to the actual cause.
 
 - Installing OpenAMS on a printer: follow [install.agents.md](install.agents.md).
+- Reporting a bug you found on a printer: follow [report.agents.md](report.agents.md).
 - Working in `klipper_mmu/`: read [klipper_mmu/AGENTS.md](klipper_mmu/AGENTS.md).
 - Error text matched to a fix: [docs/guide/troubleshooting.md](docs/guide/troubleshooting.md).
 - The customer-facing guide built from the same support history:

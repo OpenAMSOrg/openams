@@ -134,6 +134,7 @@ Details: [the install guide](docs/guide/install.md#tag-library).
 | [Troubleshooting](docs/guide/troubleshooting.md) | An error message, matched to its cause. |
 | [Configuration reference](docs/guide/reference.md) | Every option and command. |
 | [install.agents.md](install.agents.md) | You are installing with an AI agent. |
+| [report.agents.md](report.agents.md) | You found a bug and want an AI agent to write the report. |
 | [AGENTS.md](AGENTS.md) | You are an AI agent working on this code, or helping someone whose printer doesn't load, unload or change tools. |
 | [docs/README.md](docs/README.md) | Contracts, testing, the UI API and klipper-mmu internals. |
 

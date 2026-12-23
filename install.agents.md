@@ -412,11 +412,11 @@ already used by another `[mcu]`. If there is more than one: ASK.
 - **`[mfrc522 openams]`:** this section drives the RFID readers of the
   STM32F072 OpenAMS mainboard, and needs its firmware 2.0.25 or later.
   - After 6.6, read `mcu oams_mcu1`'s `mcu_version` (6.2).
-  - If the version starts with `oams_2.` and is 2.0.25 or later, keep the
-    section.
+  - If the version starts with `oams_3.`, or with `oams_2.` and is 2.0.25 or
+    later, keep the section.
   - If it starts with `oams_2.` but is older, comment the section out with
     `# openams-agent: firmware older than 2.0.25`.
-  - If it does not start with `oams_2.` (another board family), ASK "Does this
+  - If it starts with neither (another board family), ASK "Does this
     AMS use the OpenAMS mainboard's MFRC522 readers?" Comment the section out
     unless the answer is yes.
 
