@@ -106,8 +106,33 @@ class ConfigWriterTests(unittest.TestCase):
 
     def test_the_can_sample_is_never_appended_to(self):
         can_sample = (ROOT / "oams_sample.cfg").read_text()
-        with self.assertRaises(config.ConfigError):
+        with self.assertRaises(config.ConfigError) as caught:
             config.add_units(can_sample, [AMS2])
+        self.assertIn("--replace-openams1", str(caught.exception))
+
+    def test_replacing_the_can_sample_leaves_no_placeholder(self):
+        can_sample = (ROOT / "oams_sample.cfg").read_text().replace(
+            "variable_cut_x:                            2",
+            "variable_cut_x:                            7")
+        self.assertEqual(config.unfilled_sections(can_sample),
+                         ["mcu fps", "mcu oams_mcu1",
+                          "bambu_lab_tag_processor"])
+        text, _ = config.replace_openams1(can_sample)
+        text, names = config.add_units(text, [AMS2])
+        self.assertEqual(names, ["ams2"])
+        self.assertEqual(config.unfilled_sections(text), [])
+        self.assertIn("\nvariable_cut_x:                            7", text)
+        active = {s["name"] for s in config._sections(text.splitlines())}
+        self.assertEqual(active, {
+            "gcode_macro _oams_macro_variables", "oams_manager",
+            "include oams_macros.cfg", "mcu ams2", "oams ams2", "fps",
+            "filament_group T0", "filament_group T1", "filament_group T2",
+            "filament_group T3"})
+
+    def test_a_filled_in_tag_key_and_board_are_not_placeholders(self):
+        self.assertEqual(config.unfilled_sections(
+            "[mcu fps]\ncanbus_uuid: 0123456789ab\n"
+            "[bambu_lab_tag_processor]\nkey: %s\n" % ("0" * 32)), [])
 
     def test_ptfe_length_is_in_encoder_clicks(self):
         self.assertEqual(config.mm_to_clicks(2050), 2337)
@@ -246,11 +271,10 @@ class ReplaceOpenAms1Tests(unittest.TestCase):
         self.assertEqual(config.replace_openams1(sample), (sample, []))
 
 
-def fake_mcu(fd, dictionary, *, nak_first=False, stop):
+def fake_mcu(fd, dictionary, *, nak_first=False, expected=0, stop):
     """Answer Klipper identify requests on `fd` like an AMS would."""
     data = zlib.compress(json.dumps(dictionary).encode())
     buffer = bytearray()
-    expected = 0
     naked = not nak_first
     while not stop.is_set():
         try:
@@ -283,7 +307,7 @@ def fake_mcu(fd, dictionary, *, nak_first=False, stop):
 
 
 class IdentifyTests(unittest.TestCase):
-    def describe(self, dictionary, nak_first=False):
+    def describe(self, dictionary, nak_first=False, expected=0):
         master, slave = os.openpty()
         import tty
         tty.setraw(master)
@@ -291,6 +315,7 @@ class IdentifyTests(unittest.TestCase):
         stop = threading.Event()
         thread = threading.Thread(target=fake_mcu, args=(master, dictionary),
                                   kwargs={"nak_first": nak_first,
+                                          "expected": expected,
                                           "stop": stop}, daemon=True)
         thread.start()
         try:
@@ -308,6 +333,16 @@ class IdentifyTests(unittest.TestCase):
                                  "name": "AMS 2 Pro",
                                  "version": "cortex-bridge-1",
                                  "ptfe_calibration": False})
+
+    def test_an_ams_is_identified_whatever_number_it_expects(self):
+        # 2026-12-23, Voron: an AMS that expected 1 never answered. It
+        # rejected our 0 with the block that would also accept it.
+        for expected in range(16):
+            with self.subTest(expected=expected):
+                facts = self.describe({"config": {"AMS_FAMILY": "ams2",
+                                                  "AMS_BAYS": 4}},
+                                      expected=expected)
+                self.assertEqual(facts["family"], "ams2")
 
     def test_bridge_firmware_8_says_the_ams_measures_its_path(self):
         # Bridge firmware 8 keeps the older constant at 0 and publishes the
@@ -397,6 +432,10 @@ class CommandLineTests(unittest.TestCase):
             ({"relay_service": "failed"}, "systemctl start cortex-bridge"),
             ({"relay": {"units": []}}, "24 V"),
             ({"configured": []}, "config --write"),
+            ({"configured": [], "unfilled_config": ["mcu fps"]},
+             "config --write --replace-openams1"),
+            ({"unfilled_config": ["bambu_lab_tag_processor"]},
+             "[bambu_lab_tag_processor] in oams.cfg still has"),
             ({}, "Everything is connected"),
             ({"snapshot": {"reading": {
                 "class": "no-index-offered",
@@ -428,6 +467,20 @@ class CommandLineTests(unittest.TestCase):
         for overrides, expected in cases:
             self.assertIn(expected, cli.next_step(self.facts(**overrides)),
                           overrides)
+
+    def test_status_says_oams_cfg_is_the_wrong_sample(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "oams.cfg"
+            args = types.SimpleNamespace(
+                run_dir=folder, config_dir=folder, klipper_service="none")
+            for sample, expected in (("oams_sample.cfg", 1),
+                                     ("oams_cortex_bridge_sample.cfg", 0)):
+                target.write_text((ROOT / sample).read_text())
+                facts = cli.gather(args)
+                facts["usb"] = []
+                lines = [line for line in cli.status_lines(facts)
+                         if "sample for OpenAMS 1 hardware" in line]
+                self.assertEqual(len(lines), expected, sample)
 
     def test_a_silent_unit_shows_as_silent(self):
         facts = self.facts(snapshot={"snapshot": {
@@ -1294,6 +1347,75 @@ class ConfigWaitTests(unittest.TestCase):
             {FAST_UID: 0.0, SLOW_UID: None}, configured=TWO_UNITS_CFG)
         self.assertEqual(written, [FAST_UID])
         self.assertIn("%s: not online after 30 s; left out" % SLOW_UID, out)
+
+
+class ConfigIdentifyTests(unittest.TestCase):
+    """2026-12-23, Voron: an AMS HT missed one identify, `config --write` gave
+    it four bays, and Klipper stopped on its filament groups."""
+
+    def write(self, misses, base, replace=False):
+        """`_write_config` for AMS2 and HT; ``misses``: how many times each
+        does not reply first."""
+        import contextlib
+        import io
+        from unittest import mock
+        left = dict(misses)
+        facts = {"/dev/oams/" + unit["uid"]: unit for unit in (AMS2, HT)}
+
+        def describe(path):
+            uid = facts[path]["uid"]
+            if left.get(uid, 0) > 0:
+                left[uid] -= 1
+                raise identify.IdentifyError("no reply from the AMS")
+            return dict(facts[path])
+
+        units = [{"uid": unit["uid"], "path": path}
+                 for path, unit in facts.items()]
+        args = types.SimpleNamespace(fresh=False, write=True,
+                                     replace_openams1=replace)
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp, "oams.cfg")
+            target.write_text(base)
+            with mock.patch.object(identify, "describe_unit",
+                                   side_effect=describe), \
+                    mock.patch.object(cli, "time", types.SimpleNamespace(
+                        sleep=lambda seconds: None)), \
+                    contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(out):
+                code = cli._write_config(args, units, target, identify)
+            return code, target.read_text(), out.getvalue()
+
+    BRIDGE_SAMPLE = (ROOT / "oams_cortex_bridge_sample.cfg").read_text()
+
+    def test_an_ams_that_misses_once_is_asked_again(self):
+        code, text, _ = self.write({HT["uid"]: 1}, self.BRIDGE_SAMPLE)
+        self.assertEqual(code, 0)
+        self.assertEqual(config.configured_kinds(text),
+                         {AMS2["uid"]: "ams2", HT["uid"]: "ams_ht"})
+        self.assertIn("group: ams_ht-0", text)
+
+    def test_an_ams_that_never_replies_is_left_out_not_guessed(self):
+        code, text, out = self.write({HT["uid"]: 99}, self.BRIDGE_SAMPLE)
+        self.assertEqual(code, 0)
+        self.assertEqual(config.configured_uids(text), {AMS2["uid"]})
+        self.assertIn("%s: left out" % HT["uid"], out)
+
+    def test_nothing_is_written_when_no_ams_replies(self):
+        code, text, out = self.write(
+            {AMS2["uid"]: 99, HT["uid"]: 99}, self.BRIDGE_SAMPLE)
+        self.assertEqual(code, 1)
+        self.assertEqual(text, self.BRIDGE_SAMPLE)
+        self.assertIn("Nothing was changed", out)
+
+    def test_a_commented_out_fps_board_is_not_called_left_as_it_is(self):
+        can_sample = (ROOT / "oams_sample.cfg").read_text()
+        _, _, out = self.write({}, can_sample, replace=True)
+        self.assertIn("[mcu fps]: its sample value was never filled in", out)
+        self.assertNotIn("left as it is", out)
+        filled = can_sample.replace("<your_unique_FPS_UUID>", "0123456789ab")
+        _, _, out = self.write({}, filled, replace=True)
+        self.assertIn("[mcu fps] is left as it is", out)
 
 
 class ConfiguredKindsTests(unittest.TestCase):

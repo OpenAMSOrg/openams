@@ -20,6 +20,7 @@ CLICKS_PER_MM = 1.14
 UNIT_BASE_NAMES = {"ams1": "ams1", "ams2": "ams2", "ams_ht": "ams_ht"}
 CAN_SAMPLE_PLACEHOLDERS = ("<your_unique_FPS_UUID>",
                            "<your_unique_OAMS_MCU1_UUID>")
+TAG_KEY_PLACEHOLDER = "<32_HEX_CHARACTERS>"
 BEGIN_MARK = "# >>> Cortex Bridge units"
 END_MARK = "# <<< Cortex Bridge units"
 
@@ -219,6 +220,18 @@ def _sections(lines: list) -> list:
     return sections
 
 
+def unfilled_sections(text: str) -> list:
+    """The active sections that still hold a value the OpenAMS 1 sample ships
+    to be filled in. Klipper cannot start with any of them."""
+    return [section["name"] for section in _sections(text.splitlines())
+            if _option(section, "canbus_uuid") in CAN_SAMPLE_PLACEHOLDERS
+            or _option(section, "key") == TAG_KEY_PLACEHOLDER]
+
+
+def is_unfilled_can_sample(text: str) -> bool:
+    return any(name.startswith("mcu ") for name in unfilled_sections(text))
+
+
 def openams1_hardware(text: str) -> dict:
     """What in `text` belongs to OpenAMS 1 rather than the bridge: `units`,
     (oams name, mcu name) pairs whose board is not a bridge port; `wired_fps`,
@@ -259,9 +272,10 @@ def replace_openams1(text: str) -> tuple:
     Commented: each OpenAMS 1 `[oams]` and its `[mcu]`; every section that
     uses that board (`i2c_mcu:`/`mcu:` naming it, or a `<board>:` pin); FPS
     sections read from a pin; the filament groups made only of those units'
-    bays (an empty group too, so the bridge's T0.. can take its name); and
-    `[hdc1080]` once no HDC1080 sensor is left. Other boards' `[mcu]`
-    sections, an FPS board's included, are left alone."""
+    bays (an empty group too, so the bridge's T0.. can take its name);
+    `[hdc1080]` once no HDC1080 sensor is left; and any section whose sample
+    placeholder was never filled in. Other boards' `[mcu]` sections, an FPS
+    board's included, are left alone."""
     found = openams1_hardware(text)
     if found["bridge_units"] and (found["units"] or found["wired_fps"]):
         raise ConfigError(
@@ -304,6 +318,8 @@ def replace_openams1(text: str) -> tuple:
                    for s in sections if s["name"] not in why)
     if not hdc_left and any(s["name"] == "hdc1080" for s in sections):
         why["hdc1080"] = "no HDC1080 sensor is left"
+    for name in unfilled_sections(text):
+        why.setdefault(name, "its sample value was never filled in")
     out = []
     replaced = []
     for index, line in enumerate(lines):
@@ -322,11 +338,14 @@ def replace_openams1(text: str) -> tuple:
 
 def add_units(text: str, units: list) -> tuple:
     """Return (new_text, added_names) with the missing units appended."""
-    if any(placeholder in text for placeholder in CAN_SAMPLE_PLACEHOLDERS):
+    if is_unfilled_can_sample(text):
         raise ConfigError(
-            "this oams.cfg is still the CAN sample (it has placeholder "
-            "canbus_uuid lines); start from the Cortex Bridge sample with "
-            "--fresh")
+            "this oams.cfg is still the sample for OpenAMS 1 hardware (it has "
+            "placeholder canbus_uuid lines). To set it up for the Cortex "
+            "Bridge, run python3 ~/openams/tools/cortex-bridge.py config "
+            "--write --replace-openams1: it comments the OpenAMS 1 sections "
+            "out, leaves your other values as they are and keeps a copy of "
+            "the old file.")
     known = configured_uids(text)
     missing = [unit for unit in units if unit["uid"] not in known]
     if not missing:

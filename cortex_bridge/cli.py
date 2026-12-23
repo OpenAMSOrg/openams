@@ -301,9 +301,17 @@ def gather(args) -> dict:
         "klipper_service": service_state(args.klipper_service),
         "relay": status,
         "configured": sorted(configured_uids(Path(args.config_dir))),
+        "unfilled_config": bridge_config.unfilled_sections(
+            _read(Path(args.config_dir) / "oams.cfg")),
         "bundled_firmware": bundled,
         "installed_firmware": bridge_info.compare(firmware, bundled),
     }
+
+
+def has_can_sample(facts: dict) -> bool:
+    """oams.cfg is still the OpenAMS 1 sample, its board IDs not filled in."""
+    return any(name.startswith("mcu ")
+               for name in facts.get("unfilled_config") or [])
 
 
 def next_step(facts: dict) -> str:
@@ -344,7 +352,9 @@ def next_step(facts: dict) -> str:
                and unit["uid"] not in silent]
     if missing:
         return ("%d AMS online but not in your config. Run "
-                "`cortex-bridge.py config --write`." % len(missing))
+                "`cortex-bridge.py config --write%s`." % (
+                    len(missing), " --replace-openams1"
+                    if has_can_sample(facts) else ""))
     silent = {uid: quiet for uid, quiet in silent.items()
               if uid in set(facts["configured"])}
     if silent:
@@ -358,6 +368,12 @@ def next_step(facts: dict) -> str:
     reading = (facts.get("snapshot") or {}).get("reading") or {}
     if reading.get("class") in ("no-index-offered", "index-not-taken"):
         return ("%s %s" % (reading["summary"], reading["action"])).strip()
+    unfilled = facts.get("unfilled_config")
+    if unfilled:
+        return ("Klipper cannot start: %s in oams.cfg still has the sample's "
+                "placeholder. Fill it in, or comment the section out if you "
+                "do not use it, then run FIRMWARE_RESTART." % ", ".join(
+                    "[%s]" % name for name in unfilled))
     return ALL_CONNECTED
 
 
@@ -436,6 +452,14 @@ def status_lines(facts: dict) -> list:
     if rescue_state and rescue_state.get("message"):
         lines.append("  Rescue:      %s" % rescue_state["message"])
     lines.append("  Klipper:     %s" % facts["klipper_service"])
+    if has_can_sample(facts):
+        lines.append("  Config:      oams.cfg is still the sample for "
+                     "OpenAMS 1 hardware, so Klipper cannot start. With the "
+                     "bridge and the AMS connected, run ~/openams/install.sh")
+    elif facts.get("unfilled_config"):
+        lines.append("  Config:      oams.cfg still has a placeholder in %s, "
+                     "so Klipper cannot start" % ", ".join(
+                         "[%s]" % name for name in facts["unfilled_config"]))
     return lines
 
 
@@ -752,6 +776,10 @@ def confirm(question: str, assume_yes: bool) -> bool:
 # blaming the AMS connection.
 CONFIG_NEEDS_DECISION = 3
 
+# How often `config` asks an AMS what it is, and the wait before asking again.
+IDENTIFY_ROUNDS = 3
+IDENTIFY_RETRY_SECONDS = 2.0
+
 
 def cmd_config(args) -> int:
     from cortex_bridge import identify
@@ -798,21 +826,47 @@ def cmd_config(args) -> int:
             sudo_systemctl("start", args.klipper_service)
 
 
-def _write_config(args, units, target, identify) -> int:
-    described = []
+def _identify_units(units, identify) -> list:
+    """What each AMS says it is. One that does not reply is asked again after
+    the others: a single miss right after Klipper stopped is not an answer.
+    One that never replies is left out, because a wrong guess at its bays
+    stops Klipper."""
+    described = {}
+    problems = {}
+    for attempt in range(IDENTIFY_ROUNDS):
+        waiting = [unit for unit in units if unit["uid"] not in described]
+        if not waiting:
+            break
+        if attempt:
+            time.sleep(IDENTIFY_RETRY_SECONDS)
+        for unit in waiting:
+            try:
+                facts = identify.describe_unit(unit["path"])
+            except (OSError, identify.IdentifyError) as exc:
+                problems[unit["uid"]] = exc
+                continue
+            facts["uid"] = unit["uid"]
+            described[unit["uid"]] = facts
     for unit in units:
-        try:
-            facts = identify.describe_unit(unit["path"])
-        except (OSError, identify.IdentifyError) as exc:
-            print("  %s: could not identify (%s); using device_kind "
-                  "auto with 4 bays" % (unit["uid"], exc))
-            facts = {"family": "unknown", "bays": 4,
-                     "name": "AMS (unidentified)"}
-        facts["uid"] = unit["uid"]
-        print("  %s  %s, %d bay%s" % (unit["uid"], facts["name"],
-                                     facts["bays"],
-                                     "" if facts["bays"] == 1 else "s"))
-        described.append(facts)
+        facts = described.get(unit["uid"])
+        if facts is None:
+            print("  %s: left out, could not identify it (%s). Run "
+                  "`cortex-bridge.py config --write` again to add it."
+                  % (unit["uid"], problems[unit["uid"]]))
+        else:
+            print("  %s  %s, %d bay%s" % (unit["uid"], facts["name"],
+                                         facts["bays"],
+                                         "" if facts["bays"] == 1 else "s"))
+    return [described[unit["uid"]] for unit in units
+            if unit["uid"] in described]
+
+
+def _write_config(args, units, target, identify) -> int:
+    described = _identify_units(units, identify)
+    if not described:
+        print("No AMS could be identified. Nothing was changed.",
+              file=sys.stderr)
+        return 1
 
     fresh = args.fresh or not target.exists()
     base = SAMPLE.read_text("utf-8") if fresh else target.read_text("utf-8")
@@ -833,6 +887,8 @@ def _write_config(args, units, target, identify) -> int:
             print("  [%s]: %s" % (name, why))
         for _section, pin in wired:
             board = pin.lstrip("^~!").split(":", 1)[0]
+            if "mcu " + board in dict(replaced):
+                continue
             if ":" in pin and re.search(r"^\[mcu %s\]" % re.escape(board),
                                         base, re.MULTILINE):
                 print("  [mcu %s] is left as it is: keep it while that board "

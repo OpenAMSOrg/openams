@@ -149,9 +149,16 @@ class KlipperPort:
         for _attempt in range(6):
             os.write(self.fd, encode_block(self.sequence, content))
             deadline = self.clock() + timeout
+            acked = None
             while True:
                 blocks = self._read_blocks(deadline)
                 if not blocks:
+                    # An AMS that expected the next number rejects the
+                    # command with the same block that accepts it. No reply
+                    # followed, so go on from the number it named; resending
+                    # the old one would be rejected every time.
+                    if acked is not None:
+                        self.sequence = acked
                     break
                 resent = False
                 for block in blocks:
@@ -167,6 +174,7 @@ class KlipperPort:
                         self.sequence = received
                         resent = True
                         break
+                    acked = received
                 if resent:
                     break
         raise IdentifyError("no reply from the AMS")

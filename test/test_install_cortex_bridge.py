@@ -204,6 +204,29 @@ class CortexBridgeInstallTests(unittest.TestCase):
         self.assertNotIn("openams_bridge",
                          (self.config / "moonraker.conf").read_text())
 
+    def test_the_untouched_can_sample_gives_way_to_the_bridge(self):
+        # The first run did not see the bridge (a charge-only cable).
+        self.assertEqual(self.install().returncode, 0)
+        can_sample = (self.config / "oams.cfg").read_text()
+        self.assertIn("canbus_uuid", can_sample)
+        self.plug_in_bridge()
+        result = self.install()
+        self.assertInstalled(result)
+        self.assertIn("unedited OpenAMS 1 sample", result.stdout)
+        self.assertEqual((self.config / "oams.cfg").read_text(),
+                         (ROOT / "oams_cortex_bridge_sample.cfg").read_text())
+        backups = list(self.config.glob("oams.cfg.bak-*"))
+        self.assertEqual([path.read_text() for path in backups], [can_sample])
+
+    def test_an_edited_can_sample_is_left_alone(self):
+        self.assertEqual(self.install().returncode, 0)
+        edited = (self.config / "oams.cfg").read_text() + "\n# mine\n"
+        (self.config / "oams.cfg").write_text(edited)
+        self.plug_in_bridge()
+        self.assertInstalled(self.install())
+        self.assertEqual((self.config / "oams.cfg").read_text(), edited)
+        self.assertEqual(list(self.config.glob("oams.cfg.bak-*")), [])
+
     def test_flags_override_detection(self):
         result = self.install("--cortex-bridge")
         self.assertInstalled(result)

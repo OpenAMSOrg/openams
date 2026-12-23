@@ -224,7 +224,10 @@ and says so.
 
 - `No Cortex Bridge connected; skipping its relay` means the computer cannot
   see the bridge. Check the USB cable and the white LED, then run
-  `./install.sh` again. It is safe to run as often as you like.
+  `./install.sh` again. It is safe to run as often as you like. The run
+  without the bridge installed the sample `oams.cfg` for OpenAMS 1 hardware;
+  the next run with the bridge replaces it, as long as you have not edited it,
+  and keeps the old file as `oams.cfg.bak-<date>`.
 - `No AMS was added to oams.cfg yet` means the bridge is fine but no AMS
   answered. Update the bridge firmware first (below). If still no AMS
   answers, check the red LED and that the BUFFER cable and the AMS cable are
@@ -637,6 +640,8 @@ names the first thing to fix.
 | White LED off | No USB power | Use a data cable in a port on the computer itself. |
 | Red LED off | No 24 V at the BUFFER connector | Check the wires from the printer's 24 V supply, their polarity at PWR IN, and the 5 A fuse next to it. |
 | `The bridge is not on USB` | `lsusb` does not list `1a86:fe11` | A charge-only cable, a bad port, or a USB hub. Try another cable and port. |
+| `oams.cfg is still the sample for OpenAMS 1 hardware`, or Klipper stops with `bambu_lab_tag_processor key must contain exactly 16 hexadecimal bytes` | OpenAMS was installed before the computer could see the bridge. You do not need a tag key | Get the bridge on USB and the AMS powered, then run `~/openams/install.sh` again. If you edited `oams.cfg`, the installer leaves it alone: run `cortex-bridge.py config --write --replace-openams1`, which keeps your cutter values. |
+| Klipper: `No [fps] section found` | `oams.cfg` has no AMS yet | Get the AMS online, then run `cortex-bridge.py config --write` and **FIRMWARE RESTART**. To print without the AMS meanwhile, put a `#` in front of `[include oams.cfg]` in `printer.cfg`. |
 | `The bridge relay is not installed` | OpenAMS was installed without the bridge connected | Connect it and run `~/openams/install.sh` again. |
 | `Start the relay` | The `cortex-bridge` service is stopped or failed | `sudo systemctl start cortex-bridge`, then `status` again. |
 | `No AMS answers` | The bridge is running but sees no AMS | Update the bridge firmware (`cortex-bridge.py update`): an older bridge may not recognise a newer AMS. Then check the red LED, and that the 4-pin BUFFER cable and the 6-pin AMS cable are fully seated at both ends. Power the AMS off and on. |

@@ -1069,6 +1069,14 @@ is_shipped_macro_version()
     return 1
 }
 
+# True when $1 is the OpenAMS 1 sample exactly as OpenAMS shipped it, with the
+# board IDs never filled in. A file with any edit is the owner's.
+is_untouched_can_sample()
+{
+    [ ! -L "$1" ] && grep -q '^canbus_uuid: <your_unique_' "$1" \
+        && is_shipped_macro_version "$1" "oams_sample.cfg"
+}
+
 # Install a shipped macro file into the config directory as a symlink to the
 # checkout's file. An existing copy is migrated; user content is never deleted.
 link_shipped_macro()
@@ -1122,6 +1130,14 @@ install_config()
             cp "${SCRIPT_DIR}/oams_sample.cfg" "${MOONRAKER_CONFIG_DIR}/oams.cfg"
         fi
         echo -n "oams.cfg installed... "
+    elif [ "$CORTEX_BRIDGE_INSTALLED" = "1" ] && is_untouched_can_sample "${MOONRAKER_CONFIG_DIR}/oams.cfg"; then
+        # An earlier run did not see the bridge and installed the OpenAMS 1
+        # sample. Klipper cannot start with its placeholders.
+        local backup
+        backup="${MOONRAKER_CONFIG_DIR}/oams.cfg.bak-$(date +%Y%m%d-%H%M%S)"
+        mv "${MOONRAKER_CONFIG_DIR}/oams.cfg" "$backup"
+        cp "${SCRIPT_DIR}/oams_cortex_bridge_sample.cfg" "${MOONRAKER_CONFIG_DIR}/oams.cfg"
+        echo -n "oams.cfg was the unedited OpenAMS 1 sample; replaced by the Cortex Bridge sample (old file kept as ${backup})... "
     else
         echo -n "oams.cfg already exists [SKIPPED]... "
     fi
